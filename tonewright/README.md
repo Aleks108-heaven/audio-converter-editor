@@ -84,7 +84,7 @@ the left, so a file you edited in *Edit* is the version that gets converted in *
 | **Edit** | A full waveform editor: select, cut, copy, paste, delete, trim, mix-paste, markers, unlimited undo/redo, three views (Waveform, Spectral, Envelope), 33 effects, generators, recording and analysis tools. |
 | **Multitrack** | Lay several files on top of one another on separate lines, set each line's volume and panning, fade and crossfade the clips, add effects over a range, then build the whole mix into one file. See [Multitrack mixing](#multitrack-mixing). |
 | **Tags** | Title, artist, album, year, track/disc, genre, composer, comment and **cover art** for one file or many at once. Number tracks, and rename files from their tags with a live preview. |
-| **Audiobook** | Binds the library into one `.m4b` with **chapters**, tags and a cover. Chapters can be one per file, N equal parts, every X minutes (optionally snapping to pauses), or taken from markers you set in the editor. Preview and rename the chapters before creating the book. |
+| **Audiobook** | Binds the library into one `.m4b` or `.mp3` with **chapters**, tags and a cover (an MP3 book plays anywhere, picture included; audiobook players show its ID3 chapters). Chapters can be one per file, N equal parts, every X minutes (optionally snapping to pauses), or taken from markers you set in the editor. Preview and rename the chapters before creating the book. |
 
 ![Convert](docs/convert.png)
 
@@ -140,7 +140,7 @@ FFmpeg audio filter chain (for example `lowpass=f=3000,volume=2`).
   * Space: Reverb, Echo
   * Equalizer & filters: 10-band Graphic EQ, 4-band Parametric EQ, Low/High/Band filters, Bass & Treble
   * Dynamics: Compressor, Limiter, Noise Gate
-  * Restoration: Noise Reduction (learns a noise sample, or finds the noise floor itself and leaves the music and voices alone; can follow noise that changes, such as a hall, traffic, aircraft or helicopters, take down wind in a tent or outdoors, and soften sudden coughs, sneezes, barks or knocks; presets for each), Quick Denoise, Click & Clip Repair, Hum Removal, Remove DC Offset
+  * Restoration: Noise Reduction (learns a noise sample, or finds the noise floor itself and leaves the music and voices alone; can follow noise that changes, such as a hall, traffic, aircraft or helicopters, take down wind in a tent or outdoors, and soften sudden coughs, sneezes, barks or knocks; presets for each), Voice Denoise (AI: the RNNoise neural network, run by FFmpeg, takes away everything that is not a voice; for speech, podcasts and audiobooks), Quick Denoise, Click & Clip Repair, Hum Removal, Remove DC Offset
     * What it cannot do: pick one voice out of others singing or talking at the same time and loudness (a crowd
       singing along with the singer, a conversation beside the speaker), or remove a dog or a child that is as loud as
       the music and goes on for long. That needs an AI source-separation model, which Tonewright does not include.

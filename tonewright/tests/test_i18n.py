@@ -185,6 +185,7 @@ LATIN_OK = {
     "MPEG", "Layer", "PCM", "ADTS", "AIFF", "FLAC", "WAV", "WMA", "MP3", "MP2", "AAC", "AMR", "OGG", "M4A", "M4B", "RMS", "LUFS",
     "dBFS", "dBTP", "LU", "Ctrl", "Shift", "Alt", "Space", "Esc", "Home", "End", "Del", "PgUp", "PgDown", "Left", "Right",
     "DTMF", "FFT", "EBU", "DC", "Media", "Audio", "Hz", "kHz", "kbps", "mp4", "Test", "Voice", "Mic", "Input", "float", "bit",
+    "Books", "RNNoise",                                   # Apple Books; the neural network Voice Denoise runs
 }
 LATIN = re.compile(r"[A-Za-z]{3,}")
 

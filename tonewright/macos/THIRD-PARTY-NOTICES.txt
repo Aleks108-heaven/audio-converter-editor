@@ -23,4 +23,8 @@ FFmpeg 9.0.2 (ffmpeg, ffprobe), static Apple Silicon build by Martin Riedl
     https://git.martin-riedl.de/ffmpeg/build-script. If you pass this app on to other people, the GPL terms of
     FFmpeg and mutagen apply to what you pass on.
 
+RNNoise models bd, sh and cb (Voice Denoise)    not subject to copyright   https://github.com/GregorR/rnnoise-models
+    tonewright/assets/rnnoise/*.rnnn inside the app. The repository's README states that the models are not creative
+    work and so are not subject to copyright. FFmpeg's arnndn filter runs them.
+
 Fonts: the interface uses the fonts already installed with macOS (Helvetica Neue, Menlo); none are bundled.

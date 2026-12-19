@@ -1,8 +1,10 @@
 """Effects that run through ffmpeg's audio filters."""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+from pathlib import Path
 
 from .. import ffmpeg as ff
 from ..timefmt import db_to_amp
@@ -447,6 +449,74 @@ class FFTDenoise(FilterEffect):
         late = 2 * (sr // 80)
         return (f"apad=pad_len={late},afftdn=nr={_n(p['reduction'])}:nf={_n(p['floor'])}:nt=w:"
                 f"tn={1 if p['track'] else 0},atrim=start_sample={late},asetpts=N/SR/TB")
+
+
+# RNNoise models (github.com/GregorR/rnnoise-models, not subject to copyright), shipped in assets/rnnoise. Each is
+# checked against its SHA-256 before FFmpeg reads it, so a swapped or damaged file never reaches FFmpeg's parser.
+RNNOISE_DIR = Path(__file__).resolve().parents[2] / "assets" / "rnnoise"
+RNNOISE_MODELS = {
+    "bd": ("bd.rnnn", "ae3f7411e1e6a884f839a4a145c394408398f09854dbc1216ee02faafc98a17b"),
+    "sh": ("sh.rnnn", "70bb6685eb0c2a1d18e2918dca3fbfbd39317010b1802eb1b6ea73a92f3fdec0"),
+    "cb": ("cb.rnnn", "f1357c4e5be9dee8467bead486dfced2d75b640c26ad0b594fa7f102322371d9"),
+}
+_RNNOISE_RATE = 48000
+_RNNOISE_LATE = 480                       # arnndn answers one 10 ms frame late
+
+
+class ModelError(RuntimeError):
+    """A bundled model file is missing or is not the file that was shipped."""
+
+
+def rnnoise_model(key: str) -> Path:
+    name, digest = RNNOISE_MODELS[key]
+    path = RNNOISE_DIR / name
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise ModelError(f"The noise model {name} is missing. Reinstall Tonewright.") from exc
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise ModelError(f"The noise model {name} has been changed or damaged. Reinstall Tonewright.")
+    return path
+
+
+def filter_path(path: Path) -> str:
+    """A file path as the value of a filter option in an -af chain: escaped for the option (\\ ' :) and then for
+    the filter graph (\\ ' [ ] , ;), so no character of a path can end the option or start another filter."""
+    value = str(path).replace("\\", "/")              # FFmpeg takes / on Windows too, and there is less to escape
+    for chars in ("\\':", "\\'[],;"):
+        for c in chars:
+            value = value.replace(c, "\\" + c)
+    return value
+
+
+@register
+class VoiceDenoise(FilterEffect):
+    id = "voice_denoise"
+    name = "Voice Denoise (AI)"
+    category = "Restoration"
+    description = ("A small neural network (RNNoise) trained on voices takes away whatever is not a voice: hiss, "
+                   "traffic, wind, hum, clicks, a room. Made for speech, podcasts and audiobooks; on music it "
+                   "takes away instruments too, so use Noise Reduction there.")
+    keywords = "ai neural rnnoise voice speech denoise noise podcast audiobook clean"
+    params = (
+        Param("model", "Recording", "choice", "bd",
+              choices=(("bd", "Voice (keeps laughter and breaths)"), ("sh", "Speech only (strongest)"),
+                       ("cb", "Any sound (gentlest)"))),
+        Param("strength", "Strength", "float", 100.0, 0.0, 100.0, 1.0, 0, "%",
+              help="Lower it to blend some of the original back in, if the voice starts to sound processed."),
+    )
+    presets = {"Podcast or audiobook": {"model": "bd", "strength": 100.0},
+               "Noisy street": {"model": "sh", "strength": 100.0},
+               "Gentle clean-up": {"model": "bd", "strength": 70.0}}
+
+    def chain(self, p: dict, sr: int, channels: int) -> str:
+        if ff._capability_set("filters") and not ff.has_filter("arnndn"):
+            raise ModelError("This copy of FFmpeg has no RNNoise filter (arnndn), so Voice Denoise cannot run.")
+        model = filter_path(rnnoise_model(p["model"]))
+        # RNNoise works at 48 kHz only; filter_stream's output rate brings it back to the clip's own rate
+        return (f"aresample={_RNNOISE_RATE},apad=pad_len={_RNNOISE_LATE},"
+                f"arnndn=m={model}:mix={_n(p['strength'] / 100.0)},"
+                f"atrim=start_sample={_RNNOISE_LATE},asetpts=N/SR/TB")
 
 
 @register

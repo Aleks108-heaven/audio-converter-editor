@@ -1,8 +1,8 @@
-"""Audiobooks: join files into one M4B with chapters, tags and a cover."""
+"""Audiobooks: join files into one M4B or MP3 with chapters, tags and a cover."""
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Iterator, Optional
 
@@ -23,6 +23,34 @@ SPLIT_MODES = (
     ("time", "Split by time"),
     ("markers", "Split at the markers set in the editor"),
 )
+
+# The files a book can be written as. MP3 keeps its chapters in ID3v2 CHAP frames, which audiobook players
+# (Smart AudioBook Player, Prologue, foobar2000, VLC...) read; a plain music player just plays it as one track.
+BOOK_FORMATS = (
+    ("m4b", "M4B (AAC, for Apple Books and audiobook players)"),
+    ("mp3", "MP3 (plays everywhere)"),
+)
+BOOK_EXT = {"m4b": ".m4b", "mp3": ".mp3"}
+
+
+def book_format(key: str) -> str:
+    return key if key in BOOK_EXT else "m4b"
+
+
+def picture_kind(data: Optional[bytes]) -> str:
+    """'png', 'jpeg', 'gif' or 'bmp' when `data` starts like that kind of picture, else ''. Anything else is not
+    handed to FFmpeg as a cover."""
+    if not data:
+        return ""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "jpeg"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    if data.startswith(b"BM") and len(data) > 54:
+        return "bmp"
+    return ""
 
 
 @dataclass
@@ -61,6 +89,7 @@ class BookOptions:
     silence_threshold_db: float = -45.0
     silence_min_seconds: float = 0.4
     snap_window_seconds: float = 30.0
+    format: str = "m4b"                  # a key of BOOK_EXT
 
 
 def part_offsets(durations: list[float], gap: float) -> list[float]:
@@ -208,15 +237,16 @@ def create_audiobook(parts: list[Part], opts: BookOptions, out_path: Path, *,
                      chapters: Optional[list[Chapter]] = None, progress: Optional[ProgressFn] = None,
                      cancel: Optional[CancelToken] = None, pause: Optional[PauseToken] = None
                      ) -> tuple[Path, list[Chapter]]:
-    """Encode all parts into one M4B. Pass `chapters` to use a reviewed plan, otherwise
+    """Encode all parts into one M4B or MP3 (`opts.format`). Pass `chapters` to use a reviewed plan, otherwise
     they are worked out from the real decoded lengths (and pauses) after encoding."""
     if not parts:
         raise ValueError("Add at least one file to the audiobook.")
     out_path = Path(out_path)
+    fmt = book_format(opts.format)
     first = parts[0].item
-    sr = formats.nearest_rate(opts.sample_rate or first.source_sr, formats.FORMATS["m4b"].sample_rates)
+    sr = formats.nearest_rate(opts.sample_rate or first.source_sr, formats.FORMATS[fmt].sample_rates)
     channels = 1 if opts.mono else min(2, first.source_channels)
-    settings = formats.EncodeSettings(format="m4b", bitrate=opts.bitrate, sample_rate=sr, channels=channels)
+    settings = formats.EncodeSettings(format=fmt, bitrate=opts.bitrate, sample_rate=sr, channels=channels)
     args = formats.build_args(settings, sr, channels)
     gap = np.zeros((int(opts.gap_seconds * sr), channels), np.float32)
     want_pauses = chapters is None and opts.pause_detection and opts.split in ("count", "time")
@@ -234,7 +264,7 @@ def create_audiobook(parts: list[Part], opts: BookOptions, out_path: Path, *,
                     envelopes[n].feed(chunk)
                 yield chunk
 
-    work = out_path.with_name(f"{out_path.stem}.tonewright-book.m4a")
+    work = out_path.with_name(f"{out_path.stem}.tonewright-book{'.mp3' if fmt == 'mp3' else '.m4a'}")
     meta = out_path.with_name(f"{out_path.stem}.tonewright-meta.txt")
     final_tmp = out_path.with_name(f"{out_path.stem}.tonewright-final{out_path.suffix}")
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -253,10 +283,31 @@ def create_audiobook(parts: list[Part], opts: BookOptions, out_path: Path, *,
             write_ffmetadata(meta, opts, chapters, total)
         except OSError as exc:                                   # Windows Security can refuse this program, not just FFmpeg
             raise ff.OutputError(f"Could not write {meta.name}", exc.strerror or str(exc), out_path, cause=exc) from exc
-        ff.run_capture(["-y", "-v", "error", "-i", str(work), "-i", str(meta), "-map", "0:a",
-                        "-map_metadata", "1", "-map_chapters", "1", "-c", "copy",
-                        "-movflags", "+faststart", "-f", "ipod", str(final_tmp)], cancel=cancel)
-        _finish_tags(final_tmp, opts, out_path)                  # tag the temporary file, so a failure leaves nothing behind
+        if fmt == "mp3":
+            # Tags and cover go into the work file first and FFmpeg carries them over with the chapters: tagging the
+            # finished file instead would let mutagen re-sort the CHAP frames by size, and players that read
+            # chapters in file order (FFmpeg, VLC, mpv) would list them out of order.
+            tagged = opts if picture_kind(opts.cover) else replace(opts, cover=None)   # only a real picture
+            _finish_tags(work, tagged, out_path, fmt)
+
+            def remux() -> None:
+                ff.run_capture(["-y", "-v", "error", "-i", str(work), "-i", str(meta), "-map", "0",
+                                "-map_metadata", "0", "-map_chapters", "1", "-c", "copy", "-id3v2_version", "3",
+                                "-write_xing", "1", "-f", "mp3", str(final_tmp)], cancel=cancel)
+            try:
+                remux()
+            except ff.FFmpegError as exc:
+                if isinstance(exc, ff.OutputError) or tagged.cover is None:
+                    raise
+                # a picture FFmpeg cannot read (a damaged cover taken from a file's tags): the book without it,
+                # rather than no book
+                _finish_tags(work, replace(tagged, cover=None), out_path, fmt)
+                remux()
+        else:
+            ff.run_capture(["-y", "-v", "error", "-i", str(work), "-i", str(meta), "-map", "0:a",
+                            "-map_metadata", "1", "-map_chapters", "1", "-c", "copy",
+                            "-movflags", "+faststart", "-f", "ipod", str(final_tmp)], cancel=cancel)
+            _finish_tags(final_tmp, opts, out_path, fmt)        # tag the temporary file, so a failure leaves nothing behind
         ff.move_into_place(final_tmp, out_path)
     finally:
         for tmp in (work, meta, final_tmp):
@@ -269,17 +320,19 @@ def create_audiobook(parts: list[Part], opts: BookOptions, out_path: Path, *,
     return out_path, chapters
 
 
-def _finish_tags(path: Path, opts: BookOptions, final_path: Optional[Path] = None) -> None:
-    """Add the cover and mark the file as an audiobook for players that care (iTunes, Books). `final_path` is where the
+def _finish_tags(path: Path, opts: BookOptions, final_path: Optional[Path] = None, fmt: str = "m4b") -> None:
+    """Add the cover and, in an M4B, mark the file as an audiobook for players that care (iTunes, Books). The
+    chapters FFmpeg wrote stay: mutagen keeps an MP3's CHAP and CTOC frames when it saves. `final_path` is where the
     file is going, for an error message that names the file the user asked for."""
     try:
         tagmod.write_tags(path, {"title": opts.title, "album": opts.title, "artist": opts.author,
                                  "album_artist": opts.author, "composer": opts.narrator, "year": opts.year,
                                  "genre": opts.genre, "comment": opts.comment}, cover=opts.cover)
-        from mutagen.mp4 import MP4
-        f = MP4(path)
-        f["stik"] = [2]
-        f.save()
+        if fmt == "m4b":
+            from mutagen.mp4 import MP4
+            f = MP4(path)
+            f["stik"] = [2]
+            f.save()
     except (OSError, MutagenError) as exc:                       # say why (Windows Security) rather than "[Errno 9]"
         refused = tagmod.os_error_of(exc)
         if refused is None:

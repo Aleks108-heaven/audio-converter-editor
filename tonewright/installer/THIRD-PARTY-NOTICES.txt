@@ -26,4 +26,8 @@ FFmpeg (ffmpeg.exe, ffprobe.exe), "full" Windows build by gyan.dev
     scripts and notes are at https://www.gyan.dev/ffmpeg/builds/. If you pass this installer on to other people, the
     GPL terms of FFmpeg and mutagen apply to what you pass on, and you must offer them that source too.
 
+RNNoise models bd, sh and cb (Voice Denoise)    not subject to copyright   https://github.com/GregorR/rnnoise-models
+    app\tonewright\assets\rnnoise\*.rnnn. The repository's README states that the models are not creative work and so
+    are not subject to copyright. FFmpeg's arnndn filter runs them.
+
 Fonts: the interface uses the fonts already installed with Windows (Segoe UI, Cascadia Mono); none are bundled.

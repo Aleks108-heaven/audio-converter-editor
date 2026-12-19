@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComb
                                QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QRadioButton,
                                QScrollArea, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
-from ..core.audiobook import SPLIT_MODES, BookOptions, Chapter
+from ..core.audiobook import BOOK_EXT, BOOK_FORMATS, SPLIT_MODES, BookOptions, Chapter, book_format
 from ..core.settings import Settings
 from ..core.timefmt import format_time, parse_time
 from . import theme
@@ -143,6 +143,13 @@ class AudiobookPanel(QScrollArea):
 
         # ---- sound
         lay.addWidget(section_label(tr("Sound")))
+        self.format = QComboBox()
+        for key, text in BOOK_FORMATS:
+            self.format.addItem(tr(text), key)
+        self.format.setCurrentIndex(max(0, self.format.findData(book_format(str(saved.get("format", "m4b"))))))
+        self.format.setToolTip(tr("M4B is the audiobook format of Apple Books. MP3 plays on any device, with its "
+                                  "cover; audiobook players show its chapters too."))
+        lay.addWidget(_row(tr("Format"), shrinkable(self.format)))
         self.bitrate = QComboBox()
         for k in (32, 48, 64, 96, 128, 160):
             self.bitrate.addItem(tr(f"{k} kbps"), k)
@@ -175,6 +182,7 @@ class AudiobookPanel(QScrollArea):
                     self.genre.currentTextChanged, self.author.textChanged, self.narrator.textChanged,
                     self.year.textChanged):
             sig.connect(self._save)
+        self.format.currentIndexChanged.connect(self._format_changed)
         self.table.itemChanged.connect(self._table_edited)
         self._sync_visibility()
         self.set_cover(None)
@@ -245,11 +253,21 @@ class AudiobookPanel(QScrollArea):
         self._save()
         self.changed.emit()
 
+    def book_format(self) -> str:
+        return book_format(str(self.format.currentData()))
+
+    def extension(self) -> str:
+        return BOOK_EXT[self.book_format()]
+
+    def _format_changed(self, *_args) -> None:
+        self._save()
+        self.changed.emit()                 # the Save as path takes the new extension
+
     def _save(self, *_args) -> None:
         if self._loading:
             return
         self.settings.set("audiobook", {
-            "split": self.mode(), "count": self.count.value(), "every": self.every.value(),
+            "format": self.book_format(), "split": self.mode(), "count": self.count.value(), "every": self.every.value(),
             "pause": self.pause_detect.isChecked(), "keep_titles": self.keep_titles.isChecked(),
             "label": self.label.text(), "bitrate": self.bitrate.currentData(), "mono": self.mono.isChecked(),
             "rate": self.rate.currentData(), "gap": self.gap.value(), "genre": self.genre.currentText()})
@@ -261,7 +279,8 @@ class AudiobookPanel(QScrollArea):
             bitrate=int(self.bitrate.currentData()), mono=self.mono.isChecked(), sample_rate=int(self.rate.currentData()),
             split=self.mode(), chapter_count=self.count.value(), chapter_seconds=max(5.0, self.every.value()),
             pause_detection=self.pause_detect.isChecked(), keep_title_tags=self.keep_titles.isChecked(),
-            gap_seconds=self.gap.value(), chapter_label=self.label.text().strip() or tr("Chapter"))
+            gap_seconds=self.gap.value(), chapter_label=self.label.text().strip() or tr("Chapter"),
+            format=self.book_format())
 
     # ------------------------------------------------------------ chapter table
     def invalidate_plan(self) -> None:

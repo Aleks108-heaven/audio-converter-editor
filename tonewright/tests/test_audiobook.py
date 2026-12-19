@@ -141,6 +141,42 @@ def test_m4b_has_chapters_tags_cover_and_audiobook_flag(tmp_path):
     assert not list(tmp_path.glob("*tonewright*"))
 
 
+def test_mp3_book_has_id3_chapters_tags_and_cover(tmp_path):
+    from mutagen.id3 import ID3
+    o = BookOptions(title="The Book", author="A. Writer", narrator="N. Reader", year="2026", cover=PNG_1X1,
+                    split="files", bitrate=64, format="mp3")
+    parts = []
+    for i, (d, title) in enumerate(zip([1.5, 2.0, 1.0], ["Prologue", "Глава 2", "Epilogue"])):
+        path = write_wav(tmp_path / f"p{i}.wav", np.stack([sine(220 * (i + 1), d, amp=0.3)] * 2, axis=1))
+        parts.append(Part(probe_item(path), title))
+    out, chapters = create_audiobook(parts, o, tmp_path / "book.mp3")
+    info = ffmpeg.probe(out)
+    assert info.first_audio.codec == "mp3" and info.format_name == "mp3"
+    assert info.duration == pytest.approx(4.5, abs=0.15)
+    assert [(round(s, 1), t) for s, e, t in info.chapters] == [(0.0, "Prologue"), (1.5, "Глава 2"), (3.5, "Epilogue")]
+    id3 = ID3(out)
+    assert [c.start_time for c in id3.getall("CHAP")] == [0, 1500, 3500]      # in order in the file, too
+    assert id3.getall("CTOC")[0].child_element_ids == [c.element_id for c in id3.getall("CHAP")]
+    assert str(id3["TIT2"]) == "The Book" and str(id3["TALB"]) == "The Book" and str(id3["TPE1"]) == "A. Writer"
+    assert str(id3["TCOM"]) == "N. Reader" and str(id3["TCON"]) == "Audiobook" and str(id3["TDRC"]) == "2026"
+    assert id3.getall("APIC")[0].data == PNG_1X1
+    assert tags.read_tags(out).cover == PNG_1X1
+    assert not list(tmp_path.glob("*tonewright*"))
+
+
+@pytest.mark.parametrize("cover", [b"\x00not a picture" * 40, b"\xff\xd8\xff" + b"A" * 300],
+                         ids=["not-a-picture", "damaged-jpeg"])
+def test_mp3_book_with_a_damaged_cover_is_made_without_it(tmp_path, cover):
+    """A cover taken from a file's tags can be broken: the book is still made, and FFmpeg never sees bytes that are
+    not a picture at all."""
+    path = write_wav(tmp_path / "p.wav", np.stack([sine(300, 1.0)] * 2, axis=1))
+    o = BookOptions(title="B", cover=cover, format="mp3", split="files")
+    out, _ = create_audiobook([Part(probe_item(path), "One")], o, tmp_path / "book.mp3")
+    assert ffmpeg.probe(out).first_audio.codec == "mp3" and len(ffmpeg.probe(out).chapters) == 1
+    assert tags.read_tags(out).cover is None and tags.read_tags(out).title == "B"
+    assert not list(tmp_path.glob("*tonewright*"))
+
+
 def test_gap_between_files_shifts_chapters(tmp_path):
     o = BookOptions(title="B", split="files", gap_seconds=1.0, keep_title_tags=False)
     out, chapters = build(tmp_path, [1.0, 1.0, 1.0], o)

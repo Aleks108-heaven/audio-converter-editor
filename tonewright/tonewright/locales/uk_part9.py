@@ -32,4 +32,32 @@ MESSAGES = {
     "Traffic, aircraft, helicopters": "Транспорт, літаки, гелікоптери",
     "Coughs and sneezes in a talk": "Кашель і чхання під час виступу",
     "Live music, gently": "Жива музика, делікатно",
+
+    # Voice Denoise (AI)
+    "Voice Denoise (AI)": "Шумоподавлення голосу (ШІ)",
+    "A small neural network (RNNoise) trained on voices takes away whatever is not a voice: hiss, traffic, wind, "
+    "hum, clicks, a room. Made for speech, podcasts and audiobooks; on music it takes away instruments too, so use "
+    "Noise Reduction there.":
+        "Невелика нейромережа (RNNoise), навчена на голосах, прибирає все, що не є голосом: шипіння, транспорт, "
+        "вітер, гудіння, клацання, відлуння кімнати. Створена для мовлення, подкастів і аудіокниг; на музиці вона "
+        "прибирає й інструменти, тож там використовуйте «Шумоподавлення».",
+    "Voice (keeps laughter and breaths)": "Голос (сміх і подих лишаються)",
+    "Speech only (strongest)": "Лише мовлення (найсильніше)",
+    "Any sound (gentlest)": "Будь-який звук (найделікатніше)",
+    "Strength": "Сила",
+    "Lower it to blend some of the original back in, if the voice starts to sound processed.":
+        "Зменште, щоб домішати трохи оригіналу, якщо голос почне звучати обробленим.",
+    "Podcast or audiobook": "Подкаст або аудіокнига",
+    "Noisy street": "Гамірна вулиця",
+    "Gentle clean-up": "Делікатне очищення",
+
+    # Audiobook format
+    "Format": "Формат",
+    "M4B (AAC, for Apple Books and audiobook players)": "M4B (AAC, для Apple Books і програм для аудіокниг)",
+    "MP3 (plays everywhere)": "MP3 (грає будь-де)",
+    "M4B is the audiobook format of Apple Books. MP3 plays on any device, with its cover; audiobook players show "
+    "its chapters too.":
+        "M4B — формат аудіокниг Apple Books. MP3 грає на будь-якому пристрої разом з обкладинкою; програми для "
+        "аудіокниг показують і його розділи.",
+    "MP3 audiobook (*.mp3)": "Аудіокнига MP3 (*.mp3)",
 }

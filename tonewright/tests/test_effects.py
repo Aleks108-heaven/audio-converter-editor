@@ -446,6 +446,69 @@ def test_quick_denoise_does_not_move_the_sound():
     assert (k if k < n else k - 2 * n) == 0
 
 
+def _voice_in_noise(seconds: float = 4.0, channels: int = 1):
+    """A voiced, speech-like sound in syllables (a 140 Hz buzz with 24 harmonics), with steady hiss under it."""
+    rng = np.random.default_rng(1)
+    t = np.arange(int(SR * seconds)) / SR
+    phase = np.cumsum(2 * np.pi * (140 + 20 * np.sin(2 * np.pi * 0.7 * t)) / SR)
+    talking = np.sin(2 * np.pi * 3 * t) > 0.2
+    voice = sum(np.sin(k * phase) / k for k in range(1, 25)) * talking * 0.2
+    noise = rng.standard_normal((len(t), channels)) * 0.03
+    return (voice[:, None] + noise).astype(np.float32), voice.astype(np.float32), np.sin(2 * np.pi * 3 * t) < 0
+
+
+def _db_of(a) -> float:
+    return 10 * np.log10(float(np.mean(np.square(a))) + 1e-20)
+
+
+def test_voice_denoise_takes_the_noise_and_keeps_the_voice():
+    x, voice, gaps = _voice_in_noise(channels=2)
+    out = run("voice_denoise", None, x)
+    assert out.shape == x.shape and np.isfinite(out).all()
+    assert _db_of(out[gaps]) < _db_of(x[gaps]) - 10                  # the hiss between syllables goes
+    assert _db_of(out[~gaps]) == pytest.approx(_db_of(x[~gaps]), abs=1.5)    # the voice stays
+    half = run("voice_denoise", {"strength": 50.0}, x)
+    assert _db_of(out[gaps]) < _db_of(half[gaps]) < _db_of(x[gaps])
+
+
+@pytest.mark.parametrize("model", ["bd", "sh", "cb"])
+def test_voice_denoise_does_not_move_the_sound(model):
+    x, voice, _ = _voice_in_noise()
+    out = run("voice_denoise", {"model": model}, x)[:, 0]
+    n = len(voice)
+    assert len(out) == n
+    xc = np.fft.irfft(np.fft.rfft(out, 2 * n) * np.conj(np.fft.rfft(voice, 2 * n)))
+    k = int(np.argmax(np.concatenate([xc[:n], xc[-n:]])))
+    assert abs(k if k < n else k - 2 * n) <= 1
+
+
+def test_voice_denoise_refuses_a_model_that_is_not_the_shipped_one(tmp_path, monkeypatch):
+    from tonewright.core.effects import fx_ffmpeg
+    (tmp_path / "bd.rnnn").write_bytes((fx_ffmpeg.RNNOISE_DIR / "bd.rnnn").read_bytes() + b"1")
+    monkeypatch.setattr(fx_ffmpeg, "RNNOISE_DIR", tmp_path)
+    with pytest.raises(fx_ffmpeg.ModelError, match="changed or damaged"):
+        fx_ffmpeg.rnnoise_model("bd")
+    (tmp_path / "bd.rnnn").unlink()
+    with pytest.raises(fx_ffmpeg.ModelError, match="missing"):
+        fx_ffmpeg.rnnoise_model("bd")
+    assert fx.get("voice_denoise").clean({"model": "../../evil"})["model"] == "bd"     # only the shipped choices
+
+
+def test_voice_denoise_reads_its_model_from_any_folder_name(tmp_path, monkeypatch):
+    """Characters that mean something to FFmpeg's filter syntax (: ' [ ] , ;) in the install folder can neither
+    break the effect nor add a filter of their own."""
+    from tonewright.core.effects import fx_ffmpeg
+    import sys
+    odd = tmp_path / ("Мій it's [dir], a;b=c & d" + ("" if sys.platform == "win32" else ":e"))     # no : in Windows names
+    odd.mkdir()
+    for name, _ in fx_ffmpeg.RNNOISE_MODELS.values():
+        (odd / name).write_bytes((fx_ffmpeg.RNNOISE_DIR / name).read_bytes())
+    monkeypatch.setattr(fx_ffmpeg, "RNNOISE_DIR", odd)
+    x, _, gaps = _voice_in_noise(2.0)
+    out = run("voice_denoise", None, x)
+    assert _db_of(out[gaps]) < _db_of(x[gaps]) - 10
+
+
 def test_stft_roundtrip_is_transparent():
     rng = np.random.default_rng(0)
     x = rng.standard_normal(10_000).astype(np.float32)

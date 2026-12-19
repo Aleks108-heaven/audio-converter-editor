@@ -1157,7 +1157,11 @@ class MainWindow(QMainWindow):
         self.book_panel.prefill(t.album or t.title or items[0].name, t.artist or t.album_artist, t.year, t.cover)
 
     def _update_book_path(self) -> None:
-        if self._book_path_touched and self.book_bar.path.text():
+        ext = self.book_panel.extension()
+        text = self.book_bar.path.text().strip()
+        if self._book_path_touched and text:
+            if Path(text).suffix.lower() != ext:                  # a path the user chose keeps its name, in the new format
+                self.book_bar.path.setText(str(Path(text).with_suffix(ext)))
             return
         items = self.state.items
         if not items:
@@ -1165,15 +1169,17 @@ class MainWindow(QMainWindow):
             return
         title = self.book_panel.title.text().strip() or items[0].name
         folder = items[0].path.parent if items[0].path else Path.home() / "Music"
-        self.book_bar.path.setText(str(folder / (tagmod.sanitize_filename(title) + ".m4b")))
+        self.book_bar.path.setText(str(folder / (tagmod.sanitize_filename(title) + ext)))
         n = len(items)
         self.book_bar.set_status(tr(f"{n} file{'s' if n != 1 else ''} in the library will be joined, in this order."))
 
     def _browse_book(self) -> None:
-        name, _ = QFileDialog.getSaveFileName(self, tr("Save audiobook"), self.book_bar.path.text(), tr("Audiobook (*.m4b)"))
+        ext = self.book_panel.extension()
+        kinds = tr("Audiobook (*.m4b)") if ext == ".m4b" else tr("MP3 audiobook (*.mp3)")
+        name, _ = QFileDialog.getSaveFileName(self, tr("Save audiobook"), self.book_bar.path.text(), kinds)
         if name:
             self._book_path_touched = True
-            self.book_bar.path.setText(str(Path(name).with_suffix(".m4b")))
+            self.book_bar.path.setText(str(Path(name).with_suffix(ext)))
 
     def preview_chapters(self) -> None:
         if not self.state.items:
@@ -1213,7 +1219,7 @@ class MainWindow(QMainWindow):
             text = self.book_bar.path.text().strip()
             if not text:
                 return
-        path = Path(text).with_suffix(".m4b")
+        path = Path(text).with_suffix(self.book_panel.extension())
         if path.exists() and QMessageBox.question(self, tr("Create audiobook"), tr(f"{path.name} already exists. Replace it?")) != QMessageBox.StandardButton.Yes:
             return
         parts = self._parts()
