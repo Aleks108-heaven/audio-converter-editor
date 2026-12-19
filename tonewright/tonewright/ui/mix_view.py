@@ -217,7 +217,9 @@ class MixCanvas(QWidget):
     def set_playhead(self, frame: int, *, follow: bool = False) -> None:
         old = self.playhead
         self.playhead = max(0, int(frame))
-        if follow:
+        t_old = old / self.sr
+        if follow and self.t0 <= t_old <= self.t0 + self.visible_seconds:
+            # turn the page only while the playhead is in view: a view scrolled elsewhere to look for a place stays
             self.ensure_visible(self.playhead)
         for f in (old, self.playhead):
             x = int(self.frame_to_x(f))

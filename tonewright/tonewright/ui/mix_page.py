@@ -389,19 +389,25 @@ class MixController(QObject):
 
     def _effect_context(self, effect, a: int, b: int) -> EffectContext:
         sr = self.sr
-        preview_s = float(self.state.settings.get("preview_seconds", 8))
+        here = self.canvas.playhead
+        preview_start = here - a if a <= here < b else 0           # Preview starts at the playhead when it is inside
         text = tr(f"Applies to the effect line  {format_time(a / sr, ms=False, short=True)} – "
                   f"{format_time(b / sr, ms=False, short=True)}  ({(b - a) / sr:.1f} s)")
 
-        def render(effect_, vals, bypass, channels, extra, progress, cancel):
+        def render(effect_, vals, bypass, channels, extra, progress, cancel, seconds=fx.DEFAULT_PREVIEW_SECONDS):
             seq = self.project.render_tracks(a, b, cancel=cancel)
-            return fx.render_preview(effect_, vals, seq, 0, seq.frames, seconds=preview_s, bypass=bypass, channels=channels,
-                                     progress=progress, cancel=cancel, extra=extra)
+            return fx.render_preview(effect_, vals, seq, 0, seq.frames, seconds=seconds, start=preview_start,
+                                     bypass=bypass, channels=channels, progress=progress, cancel=cancel, extra=extra)
 
-        def play_array(arr, rate):
+        def play_array(arr, rate, at=0, origin=None):
+            clip = Clip.from_source(Source.from_array(arr, rate))
+            at = max(0, min(int(at), clip.frames - 1))
+            if self._preview_active and self.player.state == "playing" and self.player.swap(clip, frame=at):
+                return                                         # Bypass or new settings: carry on from the same moment
             self.stop()
             self._preview_active = True
-            self.player.play(Clip.from_source(Source.from_array(arr, rate)))
+            self.player.volume = float(self.state.settings.get("volume", 0.9))
+            self.player.play(clip, at, loop=True)
 
         def stop_preview():
             if self._preview_active:
@@ -426,7 +432,9 @@ class MixController(QObject):
         return EffectContext(range_text=text, channels=CHANNELS, frames=b - a, sr=sr, render_preview=render,
                              play_array=play_array, stop_preview=stop_preview, is_preview_playing=is_playing,
                              capture_noise=lambda: None, favorites=self.state.favorites, noise_store=self.noise_store,
-                             validate=validate)
+                             validate=validate, preview_start=preview_start, range_start=a,
+                             preview_position=lambda: self.player.position if self._preview_active else 0,
+                             settings=self.state.settings)
 
     def add_effect(self, effect_id: str, frame: Optional[int] = None) -> None:
         if self.project.empty:
@@ -528,6 +536,7 @@ class MixController(QObject):
         except AudioDeviceError as exc:
             self.error(tr("Playback"), exc)
             return
+        self.canvas.ensure_visible(start)           # the page then turns with the playhead while it stays in view
         self._timer.start()
         self.playStateChanged.emit()
 

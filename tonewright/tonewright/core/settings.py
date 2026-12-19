@@ -25,7 +25,7 @@ DEFAULTS: dict[str, Any] = {
     "show_db_scale": True,
     "mix_delete_outside": True,         # dragging a volume-curve point out of its clip deletes it
     "spectrogram_fft": 2048,
-    "preview_seconds": 8,
+    "preview_length": 30,               # seconds an effect dialog's Preview plays (the old 8 s "preview_seconds" was too short)
     "window": {},
     "ffmpeg_dir": "",
 }

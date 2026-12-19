@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -19,6 +20,8 @@ from ..i18n import tr
 
 MODES = ("waveform", "spectral", "envelope")
 MIN_FPP = 1.0 / 64.0
+PLAYHEAD_GRAB_PX = 6          # how close to the playing playhead a press in the lanes takes hold of it
+PLAYHEAD_SEEK_INTERVAL = 0.12  # seconds between seeks while the playhead is dragged, so it can be heard as it moves
 
 
 @dataclass
@@ -257,11 +260,22 @@ class Stage(QWidget):
         self.update()
 
     def set_playhead(self, frame: Optional[int]) -> None:
-        self.playhead = frame
+        """Move the playhead. While it is being dragged it stays under the pointer until let go.
+
+        Following turns the page only when the playhead runs out of the view it was in: when the view was scrolled
+        or zoomed elsewhere to look ahead (or back), it stays there, so the place to jump to can be found and
+        clicked instead of being snatched away on the next tick."""
+        if self._drag is not None and self._drag.get("kind") == "playhead":
+            if frame is not None:
+                return
+            self._drag = None                        # playback stopped while the playhead was held: let go of it
+            self._autoscroll.stop()
+        old, self.playhead = self.playhead, frame
         if frame is not None and self.follow and self._drag is None and self.doc:
             a, b = self.view_range
             span = b - a
-            if frame < a or frame > b - 0.04 * span:
+            was_visible = old is None or a <= old <= b
+            if was_visible and (frame < a or frame > b - 0.04 * span):
                 self.state.start = frame - 0.08 * span
                 self._clamp_state()
                 self._lanes_cache = None
@@ -921,6 +935,15 @@ class Stage(QWidget):
             self.markerClicked.emit(marker)
             self.set_cursor(self.doc.markers[marker].frame)
             return
+        if self._playhead_grab(pos, region) and not ev.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+            # while playing, the ruler (anywhere) and the playhead line itself pick the playhead up: drag it and
+            # playback follows it, let go and it carries on from there
+            frame = max(0, min(self._frames(), frame))
+            self._drag = {"kind": "playhead", "frame": frame, "seek_at": time.monotonic()}
+            self.playhead = frame
+            self.setCursor(Qt.CursorShape.SizeHorCursor)
+            self.update()
+            return
         sel = self.state.selection
         if ev.modifiers() & Qt.KeyboardModifier.ShiftModifier and (sel or self.state.cursor is not None):
             anchor = sel[0] if sel and frame >= sel[0] else (sel[1] if sel else self.state.cursor)
@@ -932,6 +955,11 @@ class Stage(QWidget):
         self._drag = {"kind": "select", "anchor": frame, "moved": False, "x0": pos.x(), "scrub": region == "ruler"}
         if region == "ruler":
             self.scrubRequested.emit(frame)
+
+    def _playhead_grab(self, pos: QPointF, region: Optional[str]) -> bool:
+        if self.playhead is None or region not in ("ruler", "lanes"):
+            return False
+        return region == "ruler" or abs(pos.x() - self.frame_to_x(self.playhead)) <= PLAYHEAD_GRAB_PX
 
     def _marker_at(self, pos: QPointF) -> Optional[int]:
         rr = self.ruler_rect()
@@ -974,6 +1002,8 @@ class Stage(QWidget):
                     self._env_hover = i
                 self.setCursor(Qt.CursorShape.PointingHandCursor if (i is not None or self._env_line_hit(pos))
                                else Qt.CursorShape.ArrowCursor)
+            elif self._playhead_grab(pos, region) and not (region == "ruler" and self._marker_at(pos) is not None):
+                self.setCursor(Qt.CursorShape.SizeHorCursor)
             elif region == "lanes" and self._selection_edge_at(pos.x()):
                 self.setCursor(Qt.CursorShape.SizeHorCursor)
             elif region == "ruler" and self._marker_at(pos) is not None:
@@ -999,6 +1029,9 @@ class Stage(QWidget):
             self._ov_resize(kind, pos.x())
         elif kind == "env":
             self._move_env_point(d["index"], pos)
+        elif kind == "playhead":
+            self._drag_playhead_to(pos.x())
+            self._edge_autoscroll(pos.x(), lr)
         elif kind == "edge":
             frame = self._snap(self.x_to_frame(pos.x()))
             sel = self.state.selection or (0, 0)
@@ -1021,6 +1054,15 @@ class Stage(QWidget):
                 self.scrubRequested.emit(frame)
             self._edge_autoscroll(pos.x(), lr)
         self.update()
+
+    def _drag_playhead_to(self, x: float) -> None:
+        d = self._drag
+        frame = max(0, min(self._frames(), self._snap(self.x_to_frame(x))))
+        d["frame"] = self.playhead = frame
+        now = time.monotonic()
+        if now - d["seek_at"] >= PLAYHEAD_SEEK_INTERVAL:
+            d["seek_at"] = now
+            self.seekRequested.emit(frame)
 
     def _edge_autoscroll(self, x: float, lr: QRectF) -> None:
         if x < lr.left() + 8:
@@ -1046,6 +1088,8 @@ class Stage(QWidget):
         frame = self._snap(self.x_to_frame(pos.x()))
         if d["kind"] == "select":
             self.set_selection(d["anchor"], frame)
+        elif d["kind"] == "playhead":
+            self._drag_playhead_to(pos.x())
         elif d["kind"] == "edge" and self.state.selection:
             sel = self.state.selection
             self.set_selection(frame, sel[1]) if d["edge"] == "start" else self.set_selection(sel[0], frame)
@@ -1079,7 +1123,11 @@ class Stage(QWidget):
             self.scrubEnded.emit()               # before the cursor moves, so releasing never reads as a seek
         if d["kind"] == "pan":
             self.setCursor(Qt.CursorShape.IBeamCursor)
-        if d["kind"] == "select" and not d["moved"]:
+        if d["kind"] == "playhead":
+            if self.playhead is not None:            # (playback may have stopped while it was held)
+                self.playhead = d["frame"]
+                self.seekRequested.emit(d["frame"])
+        elif d["kind"] == "select" and not d["moved"]:
             frame = d["anchor"]
             had = self.state.selection is not None
             self.state.selection = None

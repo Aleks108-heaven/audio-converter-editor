@@ -120,6 +120,14 @@ FFmpeg audio filter chain (for example `lowpass=f=3000,volume=2`).
 * **Hear by dragging.** Press and hold on the ruler above the waveform and drag: you hear the audio under the pointer,
   and it stops when you let go. That is the quickest way to find a cut by ear (while the file is already playing, a
   click on the ruler just moves the playhead).
+* **Move around while it plays.** Click anywhere in the waveform or on the ruler and playback carries on from there,
+  also outside the selection being played. Grab the playhead itself (or drag along the ruler) to move it, hearing it as
+  it goes. Scroll or zoom to look ahead and the view stays where you put it; it only turns the page again while the
+  playhead is in view.
+* **Preview an effect where you are listening.** *Preview* plays from the cursor (or the playhead, if the file is
+  playing), for 10 s to 2 minutes (30 s unless you choose otherwise), in a loop, with the playhead showing where it is.
+  *Bypass* switches between the original and the effect at the same moment; after changing a setting, *Update preview*
+  carries on from the same moment with the new sound.
 * **Panels.** The library on the left and the panel on the right fold away with the two buttons at the top right (or
   `Ctrl+B` and `Ctrl+Shift+B`, or the View menu), to give the waveform the whole window. They come back at the same width,
   and Tonewright remembers your choice.
@@ -132,7 +140,10 @@ FFmpeg audio filter chain (for example `lowpass=f=3000,volume=2`).
   * Space: Reverb, Echo
   * Equalizer & filters: 10-band Graphic EQ, 4-band Parametric EQ, Low/High/Band filters, Bass & Treble
   * Dynamics: Compressor, Limiter, Noise Gate
-  * Restoration: Noise Reduction (learns a noise sample, or finds the noise floor itself and leaves the music and voices alone), Quick Denoise, Click & Clip Repair, Hum Removal, Remove DC Offset
+  * Restoration: Noise Reduction (learns a noise sample, or finds the noise floor itself and leaves the music and voices alone; can follow noise that changes, such as a hall, traffic, aircraft or helicopters, take down wind in a tent or outdoors, and soften sudden coughs, sneezes, barks or knocks; presets for each), Quick Denoise, Click & Clip Repair, Hum Removal, Remove DC Offset
+    * What it cannot do: pick one voice out of others singing or talking at the same time and loudness (a crowd
+      singing along with the singer, a conversation beside the speaker), or remove a dog or a child that is as loud as
+      the music and goes on for long. That needs an AI source-separation model, which Tonewright does not include.
   * Channels: Balance, Channel Mixer, Vocal Remover
 * **Generate:** silence, tones and sweeps (sine/square/triangle/saw), white/pink/brown noise, dial tones,
   and speech from the voices installed in Windows.

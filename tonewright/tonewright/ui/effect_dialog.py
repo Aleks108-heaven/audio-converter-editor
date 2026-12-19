@@ -7,11 +7,11 @@ from typing import Any, Callable, Optional
 
 import numpy as np
 from PySide6.QtCore import QEvent, QTimer, Qt, Signal
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFrame, QGroupBox, QHBoxLayout,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFrame, QGroupBox, QHBoxLayout,
                                QInputDialog, QLabel, QLineEdit, QMessageBox, QScrollArea, QSlider, QSpinBox,
                                QVBoxLayout, QWidget)
 
-from ..core.effects import Effect, Param
+from ..core.effects import DEFAULT_PREVIEW_SECONDS, PREVIEW_LENGTHS, Effect, Param, preview_range
 from ..core.settings import Favorites
 from ..core.timefmt import format_time
 from . import icons
@@ -25,19 +25,30 @@ MIN_WIDTH = 580
 
 @dataclass
 class EffectContext:
-    """Everything a dialog needs from the editor, without knowing about documents."""
+    """Everything a dialog needs from the editor, without knowing about documents.
+
+    `render_preview(effect, values, bypass, channels, extra, progress, cancel, seconds=...)` renders the stretch
+    that Preview plays, from `preview_start` frames into the range (the cursor or the playhead); `play_array(audio,
+    rate, at=0, origin=None)` plays it in a loop from frame `at`, carrying straight on when a preview is already
+    playing (so Bypass and Update preview switch the sound in place). `origin` is where audio[0] lies in the file,
+    for the playhead, or None when the effect changes the length. `preview_position()` is the frame being heard.
+    """
     range_text: str
     channels: int
     frames: int
     sr: int
     render_preview: Callable[..., np.ndarray]
-    play_array: Callable[[np.ndarray, int], None]
+    play_array: Callable[..., None]
     stop_preview: Callable[[], None]
     is_preview_playing: Callable[[], bool]
     capture_noise: Callable[[], Optional[np.ndarray]]
     favorites: Favorites
     noise_store: dict = field(default_factory=dict)
     validate: Optional[Callable[[Effect, dict], Optional[str]]] = None
+    preview_start: int = 0
+    range_start: int = 0
+    preview_position: Optional[Callable[[], int]] = None
+    settings: Any = None
 
 
 class ParamControl(QWidget):
@@ -203,6 +214,9 @@ class EffectDialog(QDialog):
         self._loading = True
         self._previewing = False
         self._preview_stale = False
+        self._rendered: dict[bool, np.ndarray] = {}    # the preview with (False) and without (True) the effect
+        self._rendered_for: Optional[tuple] = None     # ...for these settings
+        self._playing_bypass = False
         values = effect.clean(params)
 
         root = QVBoxLayout(self)
@@ -267,26 +281,33 @@ class EffectDialog(QDialog):
         body.setSpacing(9)
         body.setContentsMargins(0, 0, 0, 0)
         groups: dict[str, QVBoxLayout] = {}
-        for p in effect.params:
-            if p.key in claimed or p.kind == "points":
-                continue
+        shown = [p for p in effect.params if p.key not in claimed and p.kind != "points"]
+        scrolls = len(shown) > 8
+        for p in shown:
             ctl = ParamControl(p, values[p.key])
             ctl.changed.connect(self._on_changed)
             self.controls[p.key] = ctl
             if p.group:
                 if p.group not in groups:
-                    box = QGroupBox(tr(p.group))
-                    inner = QVBoxLayout(box)
-                    inner.setSpacing(8)
-                    groups[p.group] = inner
-                    body.addWidget(box)
+                    if scrolls:
+                        box = QGroupBox(tr(p.group))
+                        inner = QVBoxLayout(box)
+                        inner.setSpacing(8)
+                        groups[p.group] = inner
+                        body.addWidget(box)
+                    else:
+                        # a box squeezes its rows to nothing outside a scroll area (their labels wrap, and the
+                        # dialog sizes itself before it knows their height): a heading over the rows instead
+                        body.addSpacing(4)
+                        body.addWidget(role_label(tr(p.group).upper(), "section"))
+                        groups[p.group] = body
                 groups[p.group].addWidget(ctl)
             else:
                 body.addWidget(ctl)
         holder = QWidget()
         holder.setLayout(body)
         generic_count = len(self.controls)
-        if generic_count > 8:
+        if scrolls:
             scroll = QScrollArea()
             scroll.setWidgetResizable(True)
             scroll.setWidget(holder)
@@ -313,6 +334,25 @@ class EffectDialog(QDialog):
         self.length_label = QLabel("")
         self.length_label.setProperty("role", "dim")
         root.addWidget(self.length_label)
+
+        # ---- how much Preview plays, and from where
+        prow = QHBoxLayout()
+        prow.setSpacing(12)
+        plab = QLabel(tr("Preview length"))
+        plab.setFixedWidth(150)
+        plab.setWordWrap(True)
+        self.preview_len = QComboBox()
+        for s in PREVIEW_LENGTHS:
+            self.preview_len.addItem(f"{s} {tr('s')}" if s < 60 else f"{s // 60} {tr('min')}", s)
+        self.preview_len.setCurrentIndex(max(0, self.preview_len.findData(self._stored_preview_seconds())))
+        self.preview_len.currentIndexChanged.connect(self._preview_length_chosen)
+        self.preview_from = QLabel("")
+        self.preview_from.setProperty("role", "dim")
+        prow.addWidget(plab)
+        prow.addWidget(self.preview_len)
+        prow.addWidget(self.preview_from, 1)
+        root.addLayout(prow)
+        self._show_preview_start()
         root.addWidget(divider())
 
         # ---- buttons
@@ -324,6 +364,7 @@ class EffectDialog(QDialog):
         buttons.addStretch(1)
         self.bypass = QCheckBox(tr("Bypass"))
         self.bypass.setToolTip(tr("Preview the original sound, without the effect, to compare"))
+        self.bypass.toggled.connect(self._bypass_toggled)
         buttons.addWidget(self.bypass)
         self.preview_btn = make_button(tr("Preview"), icon="play")
         self.preview_btn.clicked.connect(self._toggle_preview)
@@ -338,6 +379,7 @@ class EffectDialog(QDialog):
         root.addLayout(buttons)
 
         self._fit_width()
+        self._fit_height()
         self._timer = QTimer(self)
         self._timer.setInterval(160)
         self._timer.timeout.connect(self._poll_preview)
@@ -354,6 +396,19 @@ class EffectDialog(QDialog):
         wanted = max(MIN_WIDTH, self.layout().minimumSize().width())
         if wanted != self.minimumWidth():
             self.setMinimumWidth(wanted)
+
+    def _fit_height(self) -> None:
+        """Open tall enough for every row. Left to itself a dialog opens at most two thirds of the screen high,
+        and the layout, whose wrapped labels under-report their height, then squeezed the rows of a dialog with
+        many settings (Noise Reduction on a 1080p screen at 175 %) until the spin boxes were cut in half."""
+        lay = self.layout()
+        if lay is None:
+            return
+        width = max(self.minimumWidth(), lay.sizeHint().width())
+        want = max(lay.sizeHint().height(), lay.heightForWidth(width) if lay.hasHeightForWidth() else 0)
+        screen = self.screen() or QApplication.primaryScreen()
+        room = screen.availableGeometry().height() - 48 if screen is not None else want
+        self.resize(width, max(lay.minimumSize().height(), min(want, room)))
 
     def event(self, ev) -> bool:
         handled = super().event(ev)
@@ -410,9 +465,13 @@ class EffectDialog(QDialog):
         self.presets.setCurrentIndex(0)
         self.presets.blockSignals(False)
         if self._previewing:
-            self._preview_stale = True
-            self.preview_btn.setText(tr("Update preview"))
-            self.preview_btn.setIcon(icons.icon("refresh", 16))
+            self._mark_stale()
+
+    def _mark_stale(self) -> None:
+        """What plays no longer matches the settings: the button offers to hear the new ones from the same moment."""
+        self._preview_stale = True
+        self.preview_btn.setText(tr("Update preview"))
+        self.preview_btn.setIcon(icons.icon("refresh", 16))
 
     def _preset_chosen(self, index: int) -> None:
         data = self.presets.itemData(index)
@@ -438,28 +497,98 @@ class EffectDialog(QDialog):
             QMessageBox.information(self, tr("Favorites"), tr(f"Saved “{name.strip()}”. Find it in the Favorites tab."))
 
     # ---- preview
-    def _toggle_preview(self) -> None:
-        if self._previewing and not self._preview_stale:
-            self._stop_preview()
-            return
-        self.ctx.stop_preview()
-        vals, extra = self.values(), self.extra()
-        bypass, channels = self.bypass.isChecked(), self.selected_channels()
+    def _stored_preview_seconds(self) -> int:
+        try:
+            want = int(self.ctx.settings.get("preview_length", DEFAULT_PREVIEW_SECONDS))
+        except (AttributeError, TypeError, ValueError):
+            want = DEFAULT_PREVIEW_SECONDS
+        return want if want in PREVIEW_LENGTHS else DEFAULT_PREVIEW_SECONDS
+
+    def preview_seconds(self) -> int:
+        return int(self.preview_len.currentData() or DEFAULT_PREVIEW_SECONDS)
+
+    def _preview_window(self) -> tuple[int, int]:
+        """(first frame into the range, frames) of what Preview plays."""
+        return preview_range(self.ctx.frames, self.ctx.sr, self.preview_seconds(), self.ctx.preview_start)
+
+    def _preview_length_chosen(self, _index: int = 0) -> None:
+        if self.ctx.settings is not None:
+            self.ctx.settings.set("preview_length", self.preview_seconds())
+        self._show_preview_start()
+        if self._previewing:
+            self._mark_stale()
+
+    def _show_preview_start(self) -> None:
+        off, _ = self._preview_window()
+        at = format_time((self.ctx.range_start + off) / max(1, self.ctx.sr), ms=False, short=True)
+        self.preview_from.setText(tr(f"from {at}, in a loop"))
+
+    def _preview_key(self) -> tuple:
+        noise = self.extra().get("noise")
+        return (repr(sorted(self.values().items())), repr(self.selected_channels()), self.preview_seconds(),
+                id(noise) if noise is not None else None)
+
+    def _render(self, bypass: bool) -> Optional[np.ndarray]:
+        """The preview with or without the effect, rendered once for the current settings (so Bypass switches back
+        and forth without waiting). None if it failed or was cancelled."""
+        key = self._preview_key()
+        if key != self._rendered_for:
+            self._rendered, self._rendered_for = {}, key
+        if bypass in self._rendered:
+            return self._rendered[bypass]
+        vals, extra, channels, seconds = self.values(), self.extra(), self.selected_channels(), self.preview_seconds()
 
         def job(progress, cancel):
-            return self.ctx.render_preview(self.effect, vals, bypass, channels, extra, progress, cancel)
+            return self.ctx.render_preview(self.effect, vals, bypass, channels, extra, progress, cancel, seconds=seconds)
 
         try:
             ok, audio = run_task(self, tr("Preparing preview…"), job, delay_ms=400)
         except Exception as exc:  # noqa: BLE001 - shown to the user
             QMessageBox.warning(self, tr(self.effect.name), tr(str(exc).strip() or repr(exc)))
-            self._stop_preview()
-            return
+            return None
         if not ok or audio is None or len(audio) == 0:
+            return None
+        self._rendered[bypass] = audio
+        return audio
+
+    def _heard_position(self) -> int:
+        if self.ctx.preview_position is None:
+            return 0
+        try:
+            return max(0, int(self.ctx.preview_position()))
+        except Exception:  # noqa: BLE001 - only a convenience
+            return 0
+
+    def _toggle_preview(self) -> None:
+        if self._previewing and not self._preview_stale:
             self._stop_preview()
             return
-        self.ctx.play_array(audio, self.ctx.sr)
-        self._previewing, self._preview_stale = True, False
+        self._play_preview(self.bypass.isChecked())
+
+    def _bypass_toggled(self, on: bool) -> None:
+        if self._previewing:
+            self._play_preview(on)                 # switch what is heard at once, at the same moment
+
+    def _play_preview(self, bypass: bool) -> None:
+        """Start the preview, or switch a playing one to new settings or to Bypass where it is: a change is
+        heard against the same bar of music, not from the start again."""
+        was = self._rendered.get(self._playing_bypass) if self._previewing else None
+        was_len = len(was) if was is not None else 0
+        audio = self._render(bypass)
+        if audio is None:
+            self._stop_preview()
+            return
+        at = 0
+        if self._previewing and self.ctx.is_preview_playing() and was_len:
+            at = self._heard_position()                         # read after rendering: it kept playing meanwhile
+            if was_len != len(audio):                           # an effect that changes the length
+                at = int(at * len(audio) / was_len)
+            if at >= len(audio):
+                at = 0
+        off, frames = self._preview_window()
+        origin = self.ctx.range_start + off if len(audio) == frames else None
+        self.ctx.play_array(audio, self.ctx.sr, at=at, origin=origin)
+        self._previewing, self._preview_stale, self._playing_bypass = True, False, bypass
         self.preview_btn.setText(tr("Stop"))
         self.preview_btn.setIcon(icons.icon("stop", 16))
         self._timer.start()

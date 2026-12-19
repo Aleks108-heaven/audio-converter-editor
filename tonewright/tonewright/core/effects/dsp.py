@@ -157,16 +157,57 @@ def noise_power(x: np.ndarray) -> np.ndarray:
 # of steady noise (measured on white noise, 5 to 60 s); this puts it back.
 _FLOOR_BIAS = 1.95
 _CAP = 1.5          # slack allowed over the quiet end of the neighbourhood (a sloping noise floor)
+_UNCAPPED = 2       # the lowest bins (DC and below about 40 Hz) hold no notes, only rumble: never capped
 
 
-def _neighbour_floor(a: np.ndarray) -> np.ndarray:
-    """The quiet end (10th percentile) of each bin's neighbourhood, which widens with frequency."""
-    out = np.empty_like(a)
+def _reach(i: int) -> int:
+    """Half-width of a bin's neighbourhood, which widens with frequency."""
+    return max(6, i // 4)
+
+
+def _neighbour_floor(a: np.ndarray, points: np.ndarray | None = None) -> np.ndarray:
+    """The quiet end (10th percentile) of each bin's neighbourhood, which widens with frequency.
+
+    This keeps notes out of the noise floor even in music that never pauses, which matters more than anything
+    else here. Its price: on a noise that slopes steeply down the lowest bins (rumble) it reads a few dB low, so
+    that rumble is reduced a little less than the rest. (Measuring along the slope instead, with a median, was
+    tried: it took dense chords for noise and turned them down.) The two lowest bins, below about 40 Hz, hold no
+    notes, only rumble, and are left uncapped.
+
+    With `points`, it is measured at those bins only and joined up in between (in decibels): the floor is smooth
+    anyway, and that is cheap enough to run for every few seconds of a long recording."""
     n = len(a)
-    for i in range(n):
-        w = max(6, i // 4)
-        out[i] = np.percentile(a[max(0, i - w): i + w + 1], 10.0)
-    return out
+    at = np.arange(n) if points is None else np.asarray(points)
+    vals = np.array([np.percentile(a[max(0, i - _reach(i)): i + _reach(i) + 1], 10.0) for i in at], np.float64)
+    out = vals if points is None else np.exp(np.interp(np.arange(n), at, np.log(np.maximum(vals, 1e-30))))
+    out[:_UNCAPPED] = np.maximum(out[:_UNCAPPED], a[:_UNCAPPED] / _CAP)
+    return out.astype(a.dtype)
+
+
+def neighbour_floor_fast(a: np.ndarray) -> np.ndarray:
+    """_neighbour_floor at about a hundred bins spread evenly in pitch."""
+    n = len(a)
+    if n < 64:
+        return _neighbour_floor(a)
+    return _neighbour_floor(a, np.unique(np.concatenate([[0], np.geomspace(1, n - 1, 112).astype(int)])))
+
+
+def blur_power(power: np.ndarray) -> np.ndarray:
+    """The power spectrogram blurred over 3 frames x 5 bins, as the floor estimate measures it."""
+    return _box(_box(power, 3, 0), 5, 1)
+
+
+def floor_from_power(power: np.ndarray, quietest: float = 0.1, neighbour=_neighbour_floor,
+                     blurred: np.ndarray | None = None) -> np.ndarray:
+    """estimate_noise_power from a power spectrogram (frames, bins) that is already made (and, to save doing it
+    again for overlapping stretches, `blurred`: blur_power of it)."""
+    live = power.sum(axis=1) > 1e-14
+    if live.sum() < 8:
+        return _smooth_profile(power.mean(axis=0) + 1e-12)
+    blurred = blur_power(power[live]) if blurred is None else blurred[live]
+    floor = np.percentile(blurred, 100.0 * quietest, axis=0) * _FLOOR_BIAS
+    floor = np.minimum(floor, _CAP * neighbour(floor))
+    return _smooth_profile(floor + 1e-14)
 
 
 def estimate_noise_power(x: np.ndarray, quietest: float = 0.1) -> np.ndarray:
@@ -180,15 +221,7 @@ def estimate_noise_power(x: np.ndarray, quietest: float = 0.1) -> np.ndarray:
     Dense music with no gaps at all cannot be told from noise this way; there the captured
     noise sample is the reliable choice.
     """
-    spec = stft(x)
-    power = np.abs(spec) ** 2
-    live = power.sum(axis=1) > 1e-14
-    if live.sum() < 8:
-        return _smooth_profile(power.mean(axis=0) + 1e-12)
-    blurred = _box(_box(power[live], 3, 0), 5, 1)
-    floor = np.percentile(blurred, 100.0 * quietest, axis=0) * _FLOOR_BIAS
-    floor = np.minimum(floor, _CAP * _neighbour_floor(floor))
-    return _smooth_profile(floor + 1e-14)
+    return floor_from_power(np.abs(stft(x)) ** 2, quietest)
 
 
 def _box(a: np.ndarray, k: int, axis: int) -> np.ndarray:
@@ -200,8 +233,10 @@ def _box(a: np.ndarray, k: int, axis: int) -> np.ndarray:
     padded = np.pad(a, widths, mode="edge")
     total = np.zeros_like(a)
     length = a.shape[axis]
+    index = [slice(None)] * a.ndim
     for i in range(k):
-        total += np.take(padded, np.arange(i, i + length), axis=axis)
+        index[axis] = slice(i, i + length)                 # a view: no copy of the shifted array
+        total += padded[tuple(index)]
     return total / k
 
 
@@ -227,7 +262,14 @@ def reduce_noise(x: np.ndarray, npow: np.ndarray, reduction_db: float, alpha: fl
     """
     spec = stft(x)
     power = (np.abs(spec) ** 2).astype(np.float32)
-    noise = (np.asarray(npow, np.float32) * float(alpha) + 1e-14)[None, :]
+    noise = np.asarray(npow, np.float32) * float(alpha) + 1e-14
+    gain = wiener_gain(power, noise if noise.ndim == 2 else noise[None, :], reduction_db, smoothing)
+    return istft(spec * gain.astype(np.float32), len(x))
+
+
+def wiener_gain(power: np.ndarray, noise: np.ndarray, reduction_db: float, smoothing: float) -> np.ndarray:
+    """reduce_noise's gain (frames, bins) for a power spectrogram and a noise power that is either one row for
+    the whole of it or one row per frame (noise that changes over time)."""
     post = power / noise                                   # a-posteriori SNR per bin
     floor = 10.0 ** (-reduction_db / 20.0)
     beta = 0.85 + 0.12 * float(np.clip(smoothing, 0.0, 1.0))
@@ -244,5 +286,4 @@ def reduce_noise(x: np.ndarray, npow: np.ndarray, reduction_db: float, alpha: fl
     gain = _box(gain, 3, 1)
     snr_db = 10.0 * np.log10(prior + 1e-9)
     keep = _smoothstep((snr_db - _PROTECT_FROM_DB) / (_PROTECT_TO_DB - _PROTECT_FROM_DB))
-    gain = 1.0 - (1.0 - gain) * (1.0 - keep)
-    return istft(spec * gain.astype(np.float32), len(x))
+    return 1.0 - (1.0 - gain) * (1.0 - keep)

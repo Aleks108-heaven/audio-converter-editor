@@ -4,7 +4,7 @@ from __future__ import annotations
 import numpy as np
 
 from ..timefmt import db_to_amp
-from . import dsp
+from . import denoise, dsp
 from .base import CHUNK, Ctx, Effect, Param, register
 
 
@@ -53,14 +53,18 @@ class Reverb(Effect):
             ctx.write(conv.flush() * wet)
 
 
+_EXTRA = "Wind and sudden noises"
+
+
 @register
 class NoiseReduction(Effect):
     id = "noise_reduction"
     name = "Noise Reduction"
     category = "Restoration"
-    description = ("Removes steady background noise such as hiss, hum or room tone. For best results "
-                   "select a stretch of pure noise and capture it as the noise sample.")
-    keywords = "denoise hiss hum clean spectral gate profile"
+    description = ("Removes background noise and leaves the voice or the music alone: steady hiss, hum or room "
+                   "tone; noise that changes, like a hall, traffic or aircraft; wind; and sudden coughs, sneezes, "
+                   "barks or knocks. For steady noise, capturing a stretch of pure noise as the sample works best.")
+    keywords = "denoise hiss hum clean spectral gate profile wind cough sneeze bark dog hall aircraft helicopter traffic"
     params = (
         Param("reduction", "Noise reduction", "float", 15.0, 3.0, 60.0, 0.5, 1, "dB"),
         Param("sensitivity", "Sensitivity", "float", 5.0, 1.0, 10.0, 0.1, 1),
@@ -68,8 +72,32 @@ class NoiseReduction(Effect):
               help="Higher values sound smoother but can blur fast sounds."),
         Param("profile", "Noise profile", "choice", "auto",
               choices=(("auto", "Estimate from the quietest parts"),
-                       ("sample", "Use the captured noise sample"))),
+                       ("adaptive", "Follow noise that changes (hall, traffic, aircraft)"),
+                       ("sample", "Use the captured noise sample")),
+              help="Steady noise is measured once for the whole recording. Noise that rises and falls (a hall "
+                   "filling up, passing traffic, an aircraft or a helicopter) is measured afresh every few seconds."),
+        Param("wind", "Wind and rumble", "float", 0.0, 0.0, 100.0, 1.0, 0, "%", group=_EXTRA,
+              help="Takes down the low roar of wind on the microphones, a tent or a marquee flapping, and handling "
+                   "rumble. Works best on stereo recordings, where wind sounds different in each microphone."),
+        Param("events", "Sudden noises", "float", 0.0, 0.0, 100.0, 1.0, 0, "%", group=_EXTRA,
+              help="Turns down short bursts far louder than the voice or music around them: coughs, sneezes, barks, "
+                   "knocks, a dropped object. A single drum hit far above the music can be caught too, so keep this "
+                   "low on songs."),
     )
+    presets = {
+        "Steady hiss and hum": {"profile": "auto", "reduction": 15.0, "sensitivity": 5.0, "smoothing": 50.0,
+                                "wind": 0.0, "events": 0.0},
+        "Conference hall": {"profile": "adaptive", "reduction": 12.0, "sensitivity": 5.0, "smoothing": 60.0,
+                            "wind": 0.0, "events": 40.0},
+        "Outdoors: wind, tent, marquee": {"profile": "adaptive", "reduction": 12.0, "sensitivity": 5.0,
+                                          "smoothing": 60.0, "wind": 70.0, "events": 30.0},
+        "Traffic, aircraft, helicopters": {"profile": "adaptive", "reduction": 15.0, "sensitivity": 6.0,
+                                           "smoothing": 60.0, "wind": 20.0, "events": 0.0},
+        "Coughs and sneezes in a talk": {"profile": "adaptive", "reduction": 10.0, "sensitivity": 5.0,
+                                         "smoothing": 50.0, "wind": 0.0, "events": 70.0},
+        "Live music, gently": {"profile": "adaptive", "reduction": 9.0, "sensitivity": 4.0, "smoothing": 70.0,
+                               "wind": 0.0, "events": 0.0},
+    }
     editor = "noise_profile"
 
     _BLOCK = 1 << 20
@@ -77,23 +105,31 @@ class NoiseReduction(Effect):
 
     def process(self, ctx: Ctx) -> None:
         p = ctx.params
-        ch = ctx.channels
+        ch, sr = ctx.channels, ctx.sr
         noise = ctx.extra.get("noise") if p["profile"] == "sample" else None
+        profiles = None
         if noise is not None and len(noise) > 4 * dsp.N_FFT:
             profiles = [dsp.noise_power(noise[:, c]) for c in range(ch)]
-        else:
-            probe = ctx.read_full(0, min(ctx.span, 90 * ctx.sr))
+        elif p["profile"] != "adaptive":
+            probe = ctx.read_full(0, min(ctx.span, 90 * sr))
             profiles = [dsp.estimate_noise_power(probe[:, c]) for c in range(ch)]
         alpha = 0.8 + 0.12 * p["sensitivity"]
         smoothing = p["smoothing"] / 100.0
-        for start in range(0, ctx.frames, self._BLOCK):
+        wind, events = p["wind"] / 100.0, p["events"] / 100.0
+        simple = profiles is not None and not wind and not events
+        size = self._BLOCK
+        overlap = self._OVERLAP if simple else max(self._OVERLAP, denoise.context_samples(sr))
+        for start in range(0, ctx.frames, size):
             ctx.check()
-            lo = max(0, start - self._OVERLAP)
-            hi = min(ctx.frames, start + self._BLOCK + self._OVERLAP)
+            lo = max(0, start - overlap)
+            hi = min(ctx.frames, start + size + overlap)
             block = ctx.read(lo, hi)
-            out = np.empty_like(block)
-            for c in range(ch):
-                out[:, c] = dsp.reduce_noise(block[:, c], profiles[c], p["reduction"], alpha, smoothing)
-            keep = min(self._BLOCK, ctx.frames - start)
+            if simple:
+                out = np.empty_like(block)
+                for c in range(ch):
+                    out[:, c] = dsp.reduce_noise(block[:, c], profiles[c], p["reduction"], alpha, smoothing)
+            else:
+                out = denoise.clean(block, sr, profiles, p["reduction"], alpha, smoothing, wind, events)
+            keep = min(size, ctx.frames - start)
             ctx.write(out[start - lo: start - lo + keep])
             ctx.report((start + keep) / max(1, ctx.frames))

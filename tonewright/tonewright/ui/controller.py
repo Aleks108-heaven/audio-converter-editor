@@ -84,6 +84,7 @@ class Controller(QObject):
         self.last_effect: Optional[tuple[str, dict]] = None
         self._last_params: dict[str, dict] = {}
         self._preview_active = False
+        self._preview_origin: Optional[int] = None   # where an effect preview's first frame lies in the file, for the playhead
         self._scrubbing = False
         self._scrub_at = 0.0
         self._play_origin = 0
@@ -616,31 +617,42 @@ class Controller(QObject):
         sel = self.stage.selection
         sr = doc.sr
         snap = doc.snapshot()
-        preview_s = float(self.state.settings.get("preview_seconds", 8))
+        here = self.player.position if self._active else self.stage.cursor      # Preview starts where you are listening
+        preview_start = here - a if a <= here < b else 0
         if sel:
             text = (tr(f"Applies to the selection  {format_time(a / sr, ms=False, short=True)} – "
                     f"{format_time(b / sr, ms=False, short=True)}  ({(b - a) / sr:.1f} s)"))
         else:
             text = tr(f"Applies to the whole file  ({format_time(doc.duration, ms=False, short=True)})")
 
-        def render(effect_, vals, bypass, channels, extra, progress, cancel):
-            return fx.render_preview(effect_, vals, snap, a, b, seconds=preview_s, bypass=bypass, channels=channels,
-                                     progress=progress, cancel=cancel, extra=extra)
+        def render(effect_, vals, bypass, channels, extra, progress, cancel, seconds=fx.DEFAULT_PREVIEW_SECONDS):
+            return fx.render_preview(effect_, vals, snap, a, b, seconds=seconds, start=a + preview_start, bypass=bypass,
+                                     channels=channels, progress=progress, cancel=cancel, extra=extra)
 
-        def play_array(arr, rate):
-            self.stop_playback()
+        def play_array(arr, rate, at=0, origin=None):
             clip = Clip.from_source(Source.from_array(arr, rate))
-            self._preview_active = True
-            self.stage.set_playhead(None)
-            self.player.play(clip)
+            at = max(0, min(int(at), clip.frames - 1))
+            if not (self._preview_active and self.player.state == "playing" and self.player.swap(clip, frame=at)):
+                self.stop_playback()
+                self._preview_active = True
+                self.player.volume = float(self.state.settings.get("volume", 0.9))
+                self.player.play(clip, at, loop=True)
+            self._preview_origin = origin
+            self.stage.set_playhead(None if origin is None else origin + at)
 
         def stop_preview():
             if self._preview_active:
                 self._preview_active = False
+                self._preview_origin = None
                 self.player.stop()
+                self.stage.set_playhead(None)
+                self.transport.meter.reset()
 
         def is_playing():
             return self._preview_active and self.player.state == "playing"
+
+        def position():
+            return self.player.position if self._preview_active else 0
 
         def capture():
             s = self.stage.selection
@@ -659,7 +671,8 @@ class Controller(QObject):
         return EffectContext(range_text=text, channels=doc.channels, frames=b - a, sr=sr, render_preview=render,
                              play_array=play_array, stop_preview=stop_preview, is_preview_playing=is_playing,
                              capture_noise=capture, favorites=self.state.favorites, noise_store=self.noise_store,
-                             validate=validate)
+                             validate=validate, preview_start=preview_start, range_start=a,
+                             preview_position=position, settings=self.state.settings)
 
     def open_effect(self, effect_id: str, params: Optional[dict] = None) -> None:
         doc = self.doc
@@ -1206,7 +1219,9 @@ class Controller(QObject):
         self._scrubbing = False
         if self._preview_active:
             self._preview_active = False
+            self._preview_origin = None
             self.player.stop()
+            self.stage.set_playhead(None)
             self._refresh_play_state()
             return
         if self.player.state != "stopped":
@@ -1218,8 +1233,27 @@ class Controller(QObject):
         self._refresh_play_state()
 
     def seek_requested(self, frame: int) -> None:
-        if self.player.state != "stopped" and not self._preview_active:
-            self.player.seek(frame)
+        """A click, or the playhead dragged, while the file plays: carry on from there. A frame outside the stretch
+        that is playing (a selection, or its loop) used to be pinned to that stretch's end or start; now playback
+        simply goes on from that frame over the whole file."""
+        p, doc = self.player, self.doc
+        if p.state == "stopped" or self._preview_active or doc is None or doc.frames == 0:
+            return
+        frame = max(0, min(int(frame), doc.frames - 1))
+        lo = p.loop_range[0] if p.loop_range else 0
+        if lo <= frame < p.end:
+            p.seek(frame)
+            return
+        paused = p.state == "paused"
+        try:
+            p.play(doc.snapshot(), frame, doc.frames, loop=self.loop_on)
+        except AudioDeviceError as exc:
+            self.error(tr("Playback"), exc)
+            return
+        if paused:
+            p.pause()
+        self.stage.set_playhead(frame)
+        self._refresh_play_state()
 
     def scrub(self, frame: int) -> None:
         """Press and drag on the ruler: hear the audio under the pointer, to find a cut by ear. Does nothing while the
@@ -1302,9 +1336,13 @@ class Controller(QObject):
             self.transport.feed_meter(*p.consume_peak())
             if p.consume_finished() or p.state == "stopped":
                 self._preview_active = False
+                self._preview_origin = None
                 p.stop()
+                self.stage.set_playhead(None)
                 self.transport.meter.reset()
                 self._refresh_play_state()
+            elif self._preview_origin is not None:
+                self.stage.set_playhead(self._preview_origin + p.position)   # where in the file the preview is
             return
         doc = self.doc
         if p.state == "stopped":

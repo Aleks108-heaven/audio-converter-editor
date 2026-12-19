@@ -400,9 +400,11 @@ def _continuous_music(seconds: float = 8.0) -> np.ndarray:
     return x.astype(np.float32)[:, None]
 
 
-def test_noise_reduction_leaves_music_without_noise_alone():
+@pytest.mark.parametrize("params", [None, {"profile": "adaptive"},
+                                    {"profile": "adaptive", "wind": 100.0, "events": 100.0}])
+def test_noise_reduction_leaves_music_without_noise_alone(params):
     music = _continuous_music()
-    out = run("noise_reduction", None, music)[:, 0]
+    out = run("noise_reduction", params, music)[:, 0]
     rms_in = float(np.sqrt((music[:, 0] ** 2).mean()))
     assert db(float(np.sqrt((out ** 2).mean()))) == pytest.approx(db(rms_in), abs=0.5)
     for f in (220.0, 440.0, 880.0, 1760.0):
@@ -496,3 +498,180 @@ def test_render_preview_bypass_and_window():
     assert len(prev) == SR and float(np.abs(prev).max()) == pytest.approx(0.4 * 1.9953, rel=1e-3)
     byp = fx.render_preview(fx.get("amplify"), None, clip, 0, len(arr), seconds=1.0, bypass=True)
     np.testing.assert_array_equal(byp, arr[:SR])
+
+
+def test_render_preview_starts_where_you_are_listening():
+    ramp = np.linspace(0.0, 1.0, 10 * SR, dtype=np.float32)[:, None]
+    clip = clip_of(ramp)
+    amp = fx.get("amplify")
+    vals = {"gain": -6.0, "prevent_clipping": False}
+    prev = fx.render_preview(amp, vals, clip, 0, clip.frames, seconds=2.0, start=4 * SR)
+    np.testing.assert_allclose(prev, ramp[4 * SR: 6 * SR] * 10 ** (-6 / 20), atol=1e-6)
+    byp = fx.render_preview(amp, vals, clip, 0, clip.frames, seconds=2.0, start=4 * SR, bypass=True)
+    np.testing.assert_array_equal(byp, ramp[4 * SR: 6 * SR])               # Bypass is the very same stretch
+    late = fx.render_preview(amp, vals, clip, 0, clip.frames, seconds=2.0, start=9 * SR, bypass=True)
+    np.testing.assert_array_equal(late, ramp[8 * SR:])                      # near the end: a whole window still
+    outside = fx.render_preview(amp, vals, clip, 2 * SR, 5 * SR, seconds=2.0, start=8 * SR, bypass=True)
+    np.testing.assert_array_equal(outside, ramp[2 * SR: 4 * SR])            # not in the selection: from its start
+    # 30 s asked for, 13 s left: from the cursor to the end; 1 s left: early enough to last 10 s
+    assert fx.preview_range(25 * SR, SR, 30.0, 12 * SR) == (12 * SR, 13 * SR)
+    assert fx.preview_range(25 * SR, SR, 30.0, 24 * SR) == (15 * SR, 10 * SR)
+    assert fx.preview_range(3 * SR, SR, 30.0, 2 * SR) == (0, 3 * SR)        # shorter than that: all of it
+
+
+def test_a_preview_from_the_middle_fades_as_the_whole_selection_will():
+    arr = np.ones((10_000, 1), np.float32)
+    clip = clip_of(arr)
+    whole = fx.run_effect(fx.get("fade"), {"shape": "linear"}, clip, 0, 10_000)
+    part = fx.run_effect(fx.get("fade"), {"shape": "linear"}, clip, 0, 10_000, window=1_000, offset=6_000)
+    assert part.frames == 1_000
+    np.testing.assert_allclose(part.read(0, 1000), whole.read(6_000, 7_000), atol=1e-6)
+
+
+def test_a_preview_from_the_middle_of_one_channel():
+    left, right = sine(300, 4.0, 0.4)[:, 0], sine(500, 4.0, 0.3)[:, 0]
+    arr = np.stack([left, right], axis=1)
+    out = fx.render_preview(fx.get("invert"), None, clip_of(arr), 0, len(arr), seconds=1.0, start=2 * SR,
+                            channels=[1])
+    np.testing.assert_array_equal(out[:, 0], left[2 * SR: 3 * SR])
+    np.testing.assert_array_equal(out[:, 1], -right[2 * SR: 3 * SR])
+
+
+# ------------------------------------------------------------------ noise reduction beyond a steady hiss
+from tonewright.core.effects import denoise  # noqa: E402
+
+
+def _coloured_noise(seconds: float, exponent: float, seed: int = 4, level: float = 0.05) -> np.ndarray:
+    """Noise whose power falls as 1/f**exponent (2: the rumble of traffic, wind or air conditioning), with a
+    microphone's 40 Hz low cut."""
+    n = int(seconds * SR)
+    spec = np.fft.rfft(np.random.default_rng(seed).standard_normal(n))
+    f = np.fft.rfftfreq(n, 1 / SR)
+    spec[1:] /= f[1:] ** (exponent / 2)
+    spec[0] = 0
+    spec /= np.sqrt(1 + (40.0 / np.maximum(f, 1e-3)) ** 4)
+    y = np.fft.irfft(spec, n)
+    return (level * y / y.std()).astype(np.float32)
+
+
+def test_the_fast_noise_floor_matches_the_full_one():
+    x = _coloured_noise(10.0, 1)
+    power = (np.abs(dsp.stft(x)) ** 2).astype(np.float32)
+    full = dsp.floor_from_power(power)
+    fast = dsp.floor_from_power(power, neighbour=dsp.neighbour_floor_fast)
+    assert np.abs(10 * np.log10(fast[2:] / full[2:])).max() < 1.5
+
+
+def test_sliding_extremes_and_percentile_match_a_plain_loop():
+    rng = np.random.default_rng(1)
+    a = rng.standard_normal((57, 3)).astype(np.float32)
+    for w in (1, 3, 7, 21, 101):
+        h = (w | 1) // 2
+        want_min = np.stack([a[max(0, i - h): i + h + 1].min(axis=0) for i in range(len(a))])
+        np.testing.assert_array_equal(denoise.sliding_min(a, w), want_min)
+        np.testing.assert_array_equal(denoise.sliding_max(a, w), -denoise.sliding_min(-a, w))
+    p = denoise.sliding_percentile(a, 9, 50.0)
+    assert p.shape == a.shape
+    np.testing.assert_allclose(p[20], np.median(a[16:25], axis=0))
+
+
+def _notes(seconds: float, seed: int = 2) -> tuple[np.ndarray, np.ndarray]:
+    """A melody: harmonic notes with vibrato, 0.5 to 3 s each, short gaps between. Returns it and where notes sound."""
+    rng = np.random.default_rng(seed)
+    n = int(seconds * SR)
+    out, on, t = np.zeros(n), np.zeros(n, bool), 0
+    while t < n:
+        dur = min(int(rng.uniform(0.5, 3.0) * SR), n - t)
+        f0 = rng.choice([196.0, 247.0, 294.0, 392.0])
+        tt = np.arange(dur) / SR
+        ph = 2 * np.pi * np.cumsum(f0 * (1 + 0.006 * np.sin(2 * np.pi * 5.5 * tt))) / SR
+        env = np.minimum(1, tt / 0.03) * np.minimum(1, (tt[-1] - tt + 1e-9) / 0.08)
+        out[t:t + dur] = 0.25 * env * sum(np.sin(k * ph) / k for k in range(1, 12))
+        on[t:t + dur] = env > 0.5
+        t += dur + int(rng.uniform(0.1, 0.5) * SR)
+    return out.astype(np.float32), on
+
+
+def test_changing_noise_is_followed_and_the_notes_kept():
+    """An aircraft passing over: noise swelling by 20 dB and fading again, under a melody."""
+    music, on = _notes(30.0)
+    swell = 10 ** ((-36 + 20 * np.sin(np.linspace(0, np.pi, len(music)))) / 20)
+    noisy = (music + _coloured_noise(30.0, 1, level=1.0) * swell).astype(np.float32)[:, None]
+    adaptive = run("noise_reduction", {"profile": "adaptive", "reduction": 15.0}, noisy)[:, 0]
+    steady = run("noise_reduction", {"profile": "auto", "reduction": 15.0}, noisy)[:, 0]
+    gaps = ~on
+    assert db_rms(adaptive[gaps]) < db_rms(noisy[gaps, 0]) - 8               # measured afresh: the swell goes too
+    assert db_rms(adaptive[gaps]) < db_rms(steady[gaps]) - 5
+    assert db_rms(adaptive[on] - music[on]) < db_rms(noisy[on, 0] - music[on]) - 5     # cleaner under the notes
+    assert db_rms(adaptive[on]) == pytest.approx(db_rms(music[on]), abs=1.0)            # and the notes as loud
+
+
+def db_rms(x: np.ndarray) -> float:
+    return 10 * np.log10(float(np.mean(np.asarray(x, np.float64) ** 2)) + 1e-20)
+
+
+def _band_db(x: np.ndarray, lo: float, hi: float) -> float:
+    spec = np.fft.rfft(np.asarray(x, np.float64))
+    f = np.fft.rfftfreq(len(x), 1 / SR)
+    return 10 * np.log10(float(np.sum(np.abs(spec[(f >= lo) & (f < hi)]) ** 2)) + 1e-20)
+
+
+def _lowpassed(seconds: float, seed: int, cutoff: float = 150.0) -> np.ndarray:
+    n = int(seconds * SR)
+    spec = np.fft.rfft(np.random.default_rng(seed).standard_normal(n))
+    f = np.fft.rfftfreq(n, 1 / SR)
+    return np.fft.irfft(spec / (1 + (f / cutoff) ** 4), n)
+
+
+def test_wind_in_two_microphones_is_taken_down_and_the_music_kept():
+    music, _ = _notes(20.0)
+    gusts = np.convolve(np.repeat(np.random.default_rng(5).uniform(0.2, 1.6, 21), SR)[:len(music)],
+                        np.ones(4410) / 4410, mode="same")
+    wl, wr = (_lowpassed(20.0, s) * gusts * 1.5 for s in (6, 7))
+    windy = np.stack([music + wl, music + wr], axis=1).astype(np.float32)
+    out = run("noise_reduction", {"profile": "adaptive", "reduction": 6.0, "wind": 70.0}, windy)
+    assert _band_db(out[:, 0] - music, 20, 300) < _band_db(wl, 20, 300) - 10
+    assert _band_db(out[:, 0], 300, 4000) == pytest.approx(_band_db(music, 300, 4000), abs=0.3)
+    calm = np.stack([music, 0.9 * music], axis=1).astype(np.float32)        # no wind: nothing to take
+    out = run("noise_reduction", {"profile": "adaptive", "reduction": 3.0, "wind": 100.0}, calm)
+    assert db_rms(out - calm) < db_rms(calm) - 40
+
+
+def test_sudden_noises_are_turned_down_and_a_steady_beat_is_not():
+    rng = np.random.default_rng(9)
+    n = 20 * SR
+    t = np.arange(n) / SR
+    syllables = np.convolve((np.sin(2 * np.pi * 4 * t) > 0).astype(float), np.ones(441) / 441, mode="same")
+    voice = 0.2 * syllables * sum(np.sin(2 * np.pi * k * 140 * t) / k for k in range(1, 20))
+    drums = np.zeros(n)
+    for k in range(10 * SR, n - SR, SR // 2):                               # a kick every half second
+        m = int(0.12 * SR)
+        drums[k:k + m] += 0.6 * np.sin(2 * np.pi * 60 * np.arange(m) / SR) * np.exp(-np.arange(m) / (0.04 * SR))
+    coughs, where = np.zeros(n), np.zeros(n, bool)
+    for at in (3.0, 8.3, 15.7):
+        i, m = int(at * SR), int(0.3 * SR)
+        coughs[i:i + m] = rng.standard_normal(m) * 1.2 * np.exp(-np.arange(m) / (0.1 * SR))
+        where[i:i + m] = True
+    signal = voice + drums
+    arr = (signal + coughs).astype(np.float32)[:, None]
+    out = run("noise_reduction", {"profile": "adaptive", "reduction": 3.0, "events": 70.0}, arr)[:, 0]
+    assert db_rms(out[where]) < db_rms(arr[where, 0]) - 6
+    assert db_rms(out[~where] - signal[~where]) < db_rms(signal[~where]) - 20             # the rest is untouched
+    beat = (drums != 0) & ~where
+    assert db_rms(out[beat]) == pytest.approx(db_rms(signal[beat]), abs=0.5)
+
+
+def test_noise_reduction_with_everything_on_keeps_length_and_stays_finite():
+    rng = np.random.default_rng(11)
+    for frames in (1000, int(0.3 * SR), int(7.3 * SR)):
+        arr = (rng.standard_normal((frames, 2)) * 0.1).astype(np.float32)
+        arr[frames // 2, 0] = np.nan
+        out = run("noise_reduction", {"profile": "adaptive", "wind": 50.0, "events": 50.0}, arr)
+        assert out.shape == arr.shape and np.isfinite(out).all()
+
+
+def test_noise_reduction_presets_are_valid_settings():
+    effect = fx.get("noise_reduction")
+    assert {"Conference hall", "Outdoors: wind, tent, marquee", "Traffic, aircraft, helicopters"} <= set(effect.presets)
+    for name, data in effect.presets.items():
+        assert effect.clean({**effect.defaults(), **data}) == {**effect.defaults(), **data}, name

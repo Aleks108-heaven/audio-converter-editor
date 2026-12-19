@@ -101,22 +101,23 @@ class Ctx:
     """What an effect sees while it runs.
 
     `frames` is how much will actually be processed; `span` is the length of the
-    whole selection. They differ only while previewing the start of a long
-    selection, so position-dependent effects (fades, envelopes) still preview
-    the way they will finally sound.
+    whole selection, and `offset` is where the processed part starts within it.
+    They differ only while previewing a part of a long selection, so
+    position-dependent effects (fades, envelopes) still preview the way they
+    will finally sound.
     """
 
     def __init__(self, effect: Effect, params: dict, sr: int, channels: int, frames: int,
                  span: int, reader, full_reader, writer: SourceWriter,
                  progress: Optional[ProgressFn], cancel: Optional[CancelToken],
-                 extra: Optional[dict]) -> None:
+                 extra: Optional[dict], offset: int = 0) -> None:
         self.effect = effect
         self.params = params
         self.sr = sr
         self.channels = channels
         self.frames = frames
         self.span = span
-        self.offset = 0
+        self.offset = offset
         self._reader = reader
         self._full_reader = full_reader
         self.writer = writer
@@ -253,10 +254,10 @@ def by_category() -> list[tuple[str, list[Effect]]]:
 
 # --------------------------------------------------------------------- runner
 def _run_core(effect: Effect, params: dict, sr: int, channels: int, frames: int, span: int,
-              reader, full_reader, progress, cancel, extra) -> Source:
+              reader, full_reader, progress, cancel, extra, offset: int = 0) -> Source:
     writer = SourceWriter(sr, channels, label=effect.name)
     ctx = Ctx(effect, params, sr, channels, frames, span, reader, full_reader, writer,
-              progress, cancel, extra)
+              progress, cancel, extra, offset)
     try:
         effect.process(ctx)
     except BaseException:
@@ -277,36 +278,43 @@ def _fit(src: Source, frames: int, preserve: bool) -> Clip:
 
 def run_effect(effect: Effect, params: Optional[Mapping[str, Any]], seq: Readable, a: int, b: int, *,
                channels: Optional[Sequence[int]] = None, window: Optional[int] = None,
-               progress: Optional[ProgressFn] = None, cancel: Optional[CancelToken] = None,
-               extra: Optional[dict] = None) -> Clip:
+               offset: int = 0, progress: Optional[ProgressFn] = None,
+               cancel: Optional[CancelToken] = None, extra: Optional[dict] = None) -> Clip:
     """Apply an effect to frames [a, b) of `seq` and return the replacement audio.
 
     `channels` limits the effect to some channels (length-preserving effects only);
-    `window` processes just the first N frames, for previews.
+    `window` processes just N frames from `offset` (frames into the selection), for previews.
     """
     params = effect.clean(params)
     span = max(0, b - a)
-    frames = span if window is None else min(span, window)
+    offset = 0 if window is None else max(0, min(int(offset), max(0, span - 1)))
+    frames = span if window is None else min(span - offset, window)
     sr, nch = seq.sr, seq.channels
     preserve = effect.preserves_length(params)
 
     def full_reader(x: int, y: int) -> np.ndarray:
         return seq.read(a + x, a + y)
 
+    def reader(x: int, y: int) -> np.ndarray:
+        return seq.read(a + offset + x, a + offset + y)
+
     idx = sorted(set(channels)) if channels is not None else list(range(nch))
     if idx == list(range(nch)) or not preserve:
-        src = _run_core(effect, params, sr, nch, frames, span, full_reader, full_reader,
-                        progress, cancel, extra)
+        src = _run_core(effect, params, sr, nch, frames, span, reader, full_reader,
+                        progress, cancel, extra, offset)
         return _fit(src, frames, preserve)
 
     def sub_reader(x: int, y: int) -> np.ndarray:
+        return reader(x, y)[:, idx]
+
+    def sub_full_reader(x: int, y: int) -> np.ndarray:
         return full_reader(x, y)[:, idx]
 
     sub_extra = dict(extra or {})
     if "noise" in sub_extra:
         sub_extra["noise"] = np.asarray(sub_extra["noise"])[:, idx]
-    src = _run_core(effect, params, sr, len(idx), frames, span, sub_reader, sub_reader,
-                    scaled(progress, 0.0, 0.9), cancel, sub_extra)
+    src = _run_core(effect, params, sr, len(idx), frames, span, sub_reader, sub_full_reader,
+                    scaled(progress, 0.0, 0.9), cancel, sub_extra, offset)
     processed = _fit(src, frames, True)
     writer = SourceWriter(sr, nch, label=effect.name)
     try:
@@ -314,7 +322,7 @@ def run_effect(effect: Effect, params: Optional[Mapping[str, Any]], seq: Readabl
             if cancel is not None:
                 cancel.check()
             end = min(frames, start + CHUNK)
-            merged = full_reader(start, end).copy()
+            merged = reader(start, end).copy()
             merged[:, idx] = processed.read(start, end)
             writer.write(merged)
             if progress:
@@ -325,14 +333,31 @@ def run_effect(effect: Effect, params: Optional[Mapping[str, Any]], seq: Readabl
     return Clip.from_source(writer.finish())
 
 
+PREVIEW_LENGTHS = (10, 20, 30, 60, 120)        # seconds the effect dialogs offer
+DEFAULT_PREVIEW_SECONDS = 30
+PREVIEW_AT_LEAST = 10.0                         # seconds a preview from near the end still lasts (it starts earlier)
+
+
+def preview_range(span: int, sr: int, seconds: float, start: int = 0) -> tuple[int, int]:
+    """(first frame, frames) of a preview of `seconds` within a selection of `span` frames, asked to begin `start`
+    frames into it: there, unless so little is left after it that it would be over at once; then it begins just
+    early enough to last PREVIEW_AT_LEAST seconds (or the whole selection, when that is shorter)."""
+    window = max(1, int(seconds * sr))
+    least = min(window, max(1, int(PREVIEW_AT_LEAST * sr)))
+    off = max(0, min(int(start), span - least))
+    return off, max(0, min(window, span - off))
+
+
 def render_preview(effect: Effect, params: Optional[Mapping[str, Any]], seq: Readable, a: int, b: int, *,
-                   seconds: float = 8.0, bypass: bool = False, channels: Optional[Sequence[int]] = None,
-                   progress: Optional[ProgressFn] = None, cancel: Optional[CancelToken] = None,
-                   extra: Optional[dict] = None) -> np.ndarray:
-    """The first few seconds of the selection with the effect applied (or untouched)."""
-    window = max(1, int(seconds * seq.sr))
+                   seconds: float = DEFAULT_PREVIEW_SECONDS, start: Optional[int] = None, bypass: bool = False,
+                   channels: Optional[Sequence[int]] = None, progress: Optional[ProgressFn] = None,
+                   cancel: Optional[CancelToken] = None, extra: Optional[dict] = None) -> np.ndarray:
+    """A few seconds of the selection with the effect applied (or untouched): from frame `start` (the cursor or
+    the playhead) when it lies inside [a, b), otherwise from the beginning."""
+    span = max(0, b - a)
+    off, frames = preview_range(span, seq.sr, seconds, (start - a) if start is not None and a <= start < b else 0)
     if bypass:
-        return seq.read(a, min(b, a + window))
-    clip = run_effect(effect, params, seq, a, b, channels=channels, window=window,
+        return seq.read(a + off, a + off + frames)
+    clip = run_effect(effect, params, seq, a, b, channels=channels, window=max(1, frames), offset=off,
                       progress=progress, cancel=cancel, extra=extra)
     return clip.read(0, clip.frames)

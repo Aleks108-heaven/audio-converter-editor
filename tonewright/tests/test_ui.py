@@ -753,6 +753,106 @@ def test_clicking_the_ruler_while_playing_moves_the_playhead_and_does_not_scrub(
     ctl.stop_playback()
 
 
+def test_a_view_scrolled_ahead_while_playing_stays_there(loaded, qapp):
+    st, ctl = loaded.stage, loaded.ctl
+    st.resize(1000, 520)
+    st.zoom_fit()
+    st.zoom_at(4.0)                                          # about 0.75 s in view
+    st.scroll_to(0)
+    ctl.toggle_play()
+    assert wait_until(qapp, lambda: (st.playhead or 0) > 1000)
+    st.scroll_to(2 * SR)                                     # look ahead for the place to go to
+    ahead = st.state.start
+    pump(qapp, 300)                                          # several ticks of the playhead, off screen
+    assert st.state.start == ahead
+    target = int(st.x_to_frame(st.lane_rect().left() + 100))
+    lane_y = st.lane_rect().center().y()
+    _mouse(st, QEvent.Type.MouseButtonPress, st.lane_rect().left() + 100, lane_y)
+    _mouse(st, QEvent.Type.MouseButtonRelease, st.lane_rect().left() + 100, lane_y)
+    assert wait_until(qapp, lambda: abs(loaded.state.player.position - target) < 0.3 * SR)
+    ctl.stop_playback()
+
+
+def test_the_playhead_can_be_picked_up_and_dragged_while_playing(loaded, qapp):
+    st, ctl, player = loaded.stage, loaded.ctl, loaded.state.player
+    st.resize(1000, 520)
+    st.zoom_fit()
+    ctl.toggle_play()
+    assert wait_until(qapp, lambda: (st.playhead or 0) > 1000)
+    player.pause()                                           # hold it still where the mouse grabs it
+    pump(qapp, 60)
+    y = st.lane_rect().center().y()
+    x = st.frame_to_x(st.playhead)
+    _mouse(st, QEvent.Type.MouseButtonPress, x + 2, y)
+    target_x = st.lane_rect().left() + st.lane_rect().width() * 0.8
+    _mouse(st, QEvent.Type.MouseMove, (x + target_x) / 2, y)
+    _mouse(st, QEvent.Type.MouseMove, target_x, y)
+    target = int(st.x_to_frame(target_x))
+    assert abs(st.playhead - target) < 2000                  # the line follows the pointer, not the clock
+    _mouse(st, QEvent.Type.MouseButtonRelease, target_x, y)
+    assert st.selection is None                              # a drag of the playhead, not a new selection
+    assert abs(player.position - target) < 0.05 * SR
+    player.resume()
+    ctl.stop_playback()
+
+
+def test_a_click_past_the_selection_being_played_carries_on_there(loaded, qapp):
+    st, ctl, player = loaded.stage, loaded.ctl, loaded.state.player
+    st.set_selection(SR // 4, SR // 2)
+    ctl.toggle_play()
+    assert player.state == "playing" and player.end == SR // 2
+    ctl.seek_requested(2 * SR)                               # used to be pinned to the selection's end and stop
+    assert player.state == "playing" and player.end == 3 * SR
+    assert abs(player.position - 2 * SR) < 0.2 * SR
+    ctl.stop_playback()
+
+
+def test_effect_preview_starts_at_the_cursor_and_bypass_switches_in_place(ui, qapp, tmp_path):
+    from tonewright.ui.effect_dialog import EffectDialog
+    loaded = ui
+    loaded.ctl.open_paths(make_files(tmp_path / "long", 1, 25.0))
+    pump(qapp)
+    ctl, st, player = loaded.ctl, loaded.stage, loaded.state.player
+    st.set_cursor(12 * SR)
+    effect = fx.get("amplify")
+    ctx = ctl._effect_context(effect)
+    assert ctx.preview_start == 12 * SR
+    dlg = EffectDialog(effect, {"gain": -6.0}, ctx, loaded)
+    assert dlg.preview_seconds() == 30                       # not the old 8 s
+    assert "0:12" in dlg.preview_from.text()
+    dlg._toggle_preview()
+    assert player.state == "playing" and ctx.is_preview_playing()
+    assert player.sequence.frames == 13 * SR                 # from the cursor to the end of the 25 s file
+    assert wait_until(qapp, lambda: st.playhead is not None and st.playhead > 12 * SR)   # shown where it is
+    pump(qapp, 150)
+    first = player.sequence
+    dlg.bypass.setChecked(True)                              # A/B: the original, from the same moment
+    assert player.state == "playing" and player.sequence is not first
+    assert player.position > 0
+    np.testing.assert_array_equal(player.sequence.read(0, 100), ctl.doc.read(12 * SR, 12 * SR + 100))
+    st.set_cursor(24 * SR)                                   # 1 s before the end: it starts early enough to last
+    assert EffectDialog(effect, None, ctl._effect_context(effect), loaded)._preview_window() == (15 * SR, 10 * SR)
+    dlg.preview_len.setCurrentIndex(dlg.preview_len.findData(10))
+    assert loaded.state.settings.get("preview_length") == 10
+    assert dlg.preview_btn.text() == "Update preview"
+    dlg.done(0)
+    assert not ctx.is_preview_playing() and st.playhead is None
+
+
+def test_an_effect_dialog_opens_tall_enough_for_its_rows(loaded):
+    """Left to Qt, a dialog opens at most two thirds of the screen high and its rows get squeezed."""
+    from tonewright.ui.effect_dialog import EffectDialog
+    effect = fx.get("noise_reduction")
+    dlg = EffectDialog(effect, None, loaded.ctl._effect_context(effect), loaded)
+    lay = dlg.layout()
+    want = max(lay.sizeHint().height(), lay.heightForWidth(dlg.width()) if lay.hasHeightForWidth() else 0)
+    room = dlg.screen().availableGeometry().height() - 48
+    assert dlg.height() >= min(want, room) - 2
+    assert dlg.testAttribute(Qt.WidgetAttribute.WA_Resized)          # so exec() keeps that size
+    assert set(dlg.controls) >= {"wind", "events", "profile"}
+    dlg.deleteLater()
+
+
 def test_transport_buttons_follow_actions(loaded):
     t = loaded.transport
     t.play_btn.click()

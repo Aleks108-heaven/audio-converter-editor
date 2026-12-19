@@ -134,8 +134,6 @@ MESSAGES = {
         "Усуває тріск і клацання (вініл, невдалий монтаж) або виправляє зрізані піки.",
     "Removes everything below, above, inside or outside a frequency range.":
         "Прибирає все нижче, вище, всередині або поза межами діапазону частот.",
-    "Removes steady background noise such as hiss, hum or room tone. For best results select a stretch of pure noise and capture it as the noise sample.":
-        "Прибирає постійний фоновий шум: шипіння, гул або тло приміщення. Для кращого результату виділіть ділянку чистого шуму й запишіть її як зразок шуму.",
     "Rename": "Перейменувати",
     "Rename favourite": "Перейменувати обране",
     "Rename files from tags": "Перейменування файлів за тегами",
