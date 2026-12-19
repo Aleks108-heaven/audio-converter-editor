@@ -1,0 +1,2 @@
+# The RNNoise models are checked against SHA-256 values: their bytes must never change on checkout
+*.rnnn binary
